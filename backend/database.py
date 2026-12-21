@@ -219,7 +219,7 @@ CREATE INDEX IF NOT EXISTS idx_contacts_name ON contacts(name);
 """
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
-    "active_model": "gemini-4-hydrogen",
+    "active_model": "gemini-3.5-flash-lite",
     "active_provider": "gemini",
     "active_agent": "maya",
     "openai_base_url": "http://127.0.0.1:11434/v1",
@@ -252,10 +252,10 @@ BUILTIN_PROVIDERS: List[Dict[str, Any]] = [
         "auth_header": "x-goog-api-key",
         "auth_prefix": "",
         "models": [
-            ("gemini-4-hydrogen", "Gemini 4 Hydrogen (Flagship Free)", 1),
-            ("gemini-3.8-flash", "Gemini 3.8 Flash (Balanced Free)", 1),
-            ("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite (High RPM)", 1),
-            ("gemini-3.1-flash-lite", "Gemini 3.1 Flash-Lite (Fast)", 1),
+            ("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite (Fast Free)", 1),
+            ("gemini-3.1-flash-lite", "Gemini 3.1 Flash-Lite (High RPM)", 1),
+            ("gemini-3-flash-preview", "Gemini 3 Flash Preview", 1),
+            ("gemini-4-helium", "Gemini 4 Helium (Free)", 1),
         ],
     },
     {
@@ -400,10 +400,40 @@ class KyrosDatabase:
                         """,
                         (p["id"], mid, label, supports_search, ts),
                     )
-            # Upgrade legacy or non-chat (-tts / -image) active_model back to chat default
+            # Upgrade legacy or unavailable models back to verified working free-tier chat default
             conn.execute(
-                "UPDATE settings SET value = ?, updated_at = ? WHERE key = 'active_model' AND (value = ? OR value LIKE '%-tts\"' OR value LIKE '%-image\"')",
-                (json.dumps("gemini-4-hydrogen"), ts, json.dumps("gemini-2.5-flash")),
+                """
+                UPDATE settings
+                SET value = ?, updated_at = ?
+                WHERE key = 'active_model'
+                  AND (value IN (?, ?, ?) OR value LIKE '%-tts"' OR value LIKE '%-image"')
+                """,
+                (
+                    json.dumps("gemini-3.5-flash-lite"),
+                    ts,
+                    json.dumps("gemini-2.5-flash"),
+                    json.dumps("gemini-3.8-flash"),
+                    json.dumps("gemini-4-hydrogen"),
+                ),
+            )
+            conn.execute(
+                """
+                DELETE FROM provider_models
+                WHERE provider_id = 'gemini'
+                  AND (
+                    model_id IN ('gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-4-argon', 'gemini-4-hydrogen', 'gemini-3.8-flash')
+                    OR model_id LIKE '%-tts%'
+                    OR model_id LIKE '%-image%'
+                    OR model_id LIKE 'antigravity-%'
+                    OR model_id LIKE 'deep-research-%'
+                    OR model_id LIKE 'lyria-%'
+                    OR model_id LIKE 'genie-%'
+                    OR model_id LIKE '%computer-use%'
+                    OR model_id LIKE '%robotics%'
+                    OR model_id LIKE '%transcribe%'
+                    OR model_id LIKE 'gemini-live-%'
+                  )
+                """
             )
 
     # ------------------------------------------------------------------ settings
@@ -553,7 +583,7 @@ class KyrosDatabase:
         title: str = "New conversation",
         project_id: Optional[str] = None,
         agent_id: str = "maya",
-        model_id: str = "gemini-2.5-flash",
+        model_id: str = "gemini-3.5-flash-lite",
         pinned: bool = False,
     ) -> Dict[str, Any]:
         cid = make_id("conv")
@@ -1138,7 +1168,7 @@ class KyrosDatabase:
                 )
                 if models:
                     conn.execute(
-                        "DELETE FROM provider_models WHERE provider_id = ? AND source = 'api'",
+                        "DELETE FROM provider_models WHERE provider_id = ? AND source IN ('api', 'builtin')",
                         (provider_id,),
                     )
                     for m in models:

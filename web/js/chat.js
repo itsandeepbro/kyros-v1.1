@@ -100,7 +100,7 @@ function updateChatSubtitle(conv = null) {
 function renderFormattedText(container, rawText) {
   container.textContent = "";
   const txt = String(rawText || "");
-  const tokenRe = /(\*\*[^*\n]+\*\*|`[^`\n]+`)/g;
+  const tokenRe = /(\*\*[^*\n]+\*\*|`[^`\n]+`|\[[^\]\n]+\]\((?:https?:\/\/|\/creations\/)[^)\s]+\)|https?:\/\/[^\s<>()]+|\/creations\/[A-Za-z0-9_.-]+\.html)/g;
   let lastIdx = 0;
   let m;
   while ((m = tokenRe.exec(txt)) !== null) {
@@ -116,6 +116,27 @@ function renderFormattedText(container, rawText) {
       const c = document.createElement("code");
       c.textContent = tok.slice(1, -1);
       container.appendChild(c);
+    } else if (tok.startsWith("[")) {
+      const lm = tok.match(/^\[([^\]\n]+)\]\(((?:https?:\/\/|\/creations\/)[^)\s]+)\)$/);
+      if (lm) {
+        const a = document.createElement("a");
+        a.className = "inline-link";
+        a.href = lm[2];
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = `${lm[1]} (${lm[2]})`;
+        container.appendChild(a);
+      } else {
+        container.appendChild(document.createTextNode(tok));
+      }
+    } else {
+      const a = document.createElement("a");
+      a.className = "inline-link";
+      a.href = tok;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = tok;
+      container.appendChild(a);
     }
     lastIdx = tokenRe.lastIndex;
   }
@@ -159,12 +180,14 @@ function appendMetaBlocks(el, meta = {}) {
 
   const actions = Array.isArray(meta.tool_result?.output?.actions) ? meta.tool_result.output.actions : [];
   const openUrl = meta.tool_result?.output?.open_url || meta.needle_result?.results?.[0]?.output?.open_url;
+  const fullUrl = meta.tool_result?.output?.full_url || "";
   const intentUrl = meta.tool_result?.output?.launch_intent_url || meta.needle_result?.results?.[0]?.output?.launch_intent_url;
   const launchItems = actions.length
-    ? actions.filter((x) => x.open_url || x.launch_intent_url)
-    : ((openUrl || intentUrl) ? [{
+    ? actions.filter((x) => x.open_url || x.full_url || x.launch_intent_url)
+    : ((openUrl || fullUrl || intentUrl) ? [{
         app: meta.tool_result?.output?.app || meta.needle_result?.results?.[0]?.output?.package || "App",
         open_url: openUrl || "",
+        full_url: fullUrl,
         launch_intent_url: intentUrl || "",
       }] : []);
 
@@ -179,15 +202,31 @@ function appendMetaBlocks(el, meta = {}) {
       a.className = "btn-soft";
       a.style.display = "inline-block";
       a.style.textDecoration = "none";
-      a.href = item.open_url || item.launch_intent_url;
-      if (item.open_url) {
+      a.style.wordBreak = "break-all";
+      const linkTarget = item.full_url || item.open_url || item.launch_intent_url;
+      a.href = linkTarget;
+      if (item.open_url || item.full_url) {
         a.target = "_blank";
         a.rel = "noopener noreferrer";
       }
-      a.textContent = item.open_url && !item.app ? `↗ Open ${item.open_url}` : `↗ Launch ${item.app || "App"}`;
+      a.textContent = (item.full_url || item.open_url)
+        ? `↗ Open ${item.full_url || item.open_url}`
+        : `↗ Launch ${item.app || "App"}`;
       btnRow.appendChild(a);
     });
     el.appendChild(btnRow);
+  }
+
+  if (meta.fallback_from || meta.switched_from) {
+    const infoBox = document.createElement("div");
+    infoBox.className = "sources-box";
+    const badge = document.createElement("span");
+    badge.className = "sources-label";
+    badge.textContent = meta.fallback_from
+      ? `Offline failover (${meta.fallback_from} unavailable -> LFM2.5-230M)`
+      : `Auto-upgraded from ${meta.switched_from} -> Gemini`;
+    infoBox.appendChild(badge);
+    el.appendChild(infoBox);
   }
 
   const sources = Array.isArray(meta.sources) ? meta.sources : [];
@@ -308,7 +347,7 @@ export async function startNewConversation(projectId = currentProjectId) {
       title: "New conversation",
       project_id: projectId || null,
       agent_id: currentSettings.active_agent || "maya",
-      model_id: currentSettings.active_model || "gemini-4-hydrogen",
+      model_id: currentSettings.active_model || "gemini-3.5-flash-lite",
     },
   });
   await openConversation(res.conversation.id);
@@ -366,7 +405,7 @@ export async function sendMessage(rawText, opts = {}) {
         message: text,
         research: researchMode,
         agent_id: currentSettings.active_agent || "maya",
-        model_id: currentSettings.active_model || "gemini-4-hydrogen",
+        model_id: currentSettings.active_model || "gemini-3.5-flash-lite",
         provider: currentSettings.active_provider || "gemini",
       },
       {

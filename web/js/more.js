@@ -122,7 +122,7 @@ export async function refreshModels() {
   const res = await apiJson("/api/models");
   const models = res.models || [];
   const menu = document.getElementById("modelMenu");
-  const activeId = res.active_model || "gemini-4-hydrogen";
+  const activeId = res.active_model || "gemini-3.5-flash-lite";
   const activeProv = res.active_provider || "gemini";
   const activeObj = models.find((m) => m.id === activeId && m.provider === activeProv)
     || models.find((m) => m.id === activeId)

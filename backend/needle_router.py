@@ -82,10 +82,48 @@ def _is_tool_relevant(prompt: str, tool_name: str) -> bool:
     return not bool(_PURE_CHAT_PREFIX_RE.match(clean))
 
 
-def _fast_deterministic_calls(prompt: str) -> Optional[List[Dict[str, Any]]]:
-    """Catch unambiguous calling/contact/device intents that small models assign low confidence to."""
-    clean = " ".join((prompt or "").split()).strip()
-    cleaned = re.sub(r"^(?:hey\s+kyros|kyros|please|can\s+you|could\s+you)\s+", "", clean, flags=re.I).strip()
+def _norm_prompt(prompt: str) -> str:
+    clean = " ".join((prompt or "").split()).strip().strip(" .!?")
+    clean = re.sub(r"^(?:hey\s+kyros|kyros|please|can\s+you|could\s+you)\s+", "", clean, flags=re.I).strip()
+    return clean
+
+
+def _percent_to_brightness(raw: str) -> str:
+    val = str(raw or "").strip().lower().rstrip("%")
+    if val in ("auto", "automatic"):
+        return "auto"
+    if val in ("max", "maximum", "full", "brightest"):
+        return "255"
+    if val in ("min", "minimum", "lowest", "dim"):
+        return "0"
+    m = re.search(r"\d+", val)
+    if not m:
+        return "128"
+    num = int(m.group(0))
+    if "%" in str(raw) or num <= 100:
+        num = round(max(0, min(100, num)) * 255 / 100)
+    return str(max(0, min(255, num)))
+
+
+def _percent_to_volume(raw: str) -> int:
+    val = str(raw or "").strip().lower().rstrip("%")
+    if val in ("max", "maximum", "full"):
+        return 15
+    if val in ("min", "minimum"):
+        return 0
+    m = re.search(r"\d+", val)
+    if not m:
+        return 8
+    num = int(m.group(0))
+    if "%" in str(raw) or num > 15:
+        return round(max(0, min(100, num)) * 15 / 100)
+    return max(0, min(15, num))
+
+
+def _fast_single_deterministic(cleaned: str) -> Optional[List[Dict[str, Any]]]:
+    lower = cleaned.lower()
+    if not cleaned:
+        return None
 
     # Save contact ("save contact Mom 9876543210")
     m_save = re.match(
@@ -96,7 +134,16 @@ def _fast_deterministic_calls(prompt: str) -> Optional[List[Dict[str, Any]]]:
     if m_save and "save_contact" in TOOL_MAP:
         return [{"name": "save_contact", "arguments": {"name": m_save.group(1).strip(), "phone_number": m_save.group(2).strip()}}]
 
-    # Call or dial contact / number ("call mom", "call 9876543210", "dial +919876543210", "make a call to dad")
+    # Send SMS / text
+    m_sms = re.match(
+        r"^(?:send\s+)?(?:an?\s+)?(?:sms|text)\s+(?:message\s+)?(?:to\s+)?(\+?[0-9][0-9\s-]{4,18}?)\s+(?:saying|that|:|-)?\s*(.+)$",
+        cleaned,
+        re.I,
+    )
+    if m_sms and "send_sms" in TOOL_MAP:
+        return [{"name": "send_sms", "arguments": {"phone_number": re.sub(r"[^0-9+]", "", m_sms.group(1)), "message": m_sms.group(2).strip()}}]
+
+    # Call or dial contact / number
     m_call = re.match(
         r"^(?:make\s+(?:a\s+)?(?:phone\s+)?call\s+(?:to\s+)?|call|dial|ring)\s+([+0-9A-Za-z][+0-9A-Za-z\s._'-]{1,40})$",
         cleaned,
@@ -105,9 +152,194 @@ def _fast_deterministic_calls(prompt: str) -> Optional[List[Dict[str, Any]]]:
     if m_call:
         target = m_call.group(1).strip()
         if target.lower() not in ("me", "back", "it", "this", "that") and "make_phone_call" in TOOL_MAP:
-            return [{"name": "make_phone_call", "arguments": {"phone_number": target}}]
+            # If target is a name and we have a contact for it, supply both fields
+            args: Dict[str, Any] = {"phone_number": target, "contact_name": target if not re.search(r"\d", target) else ""}
+            return [{"name": "make_phone_call", "arguments": args}]
+
+    # Flashlight / torch
+    m_torch = re.match(
+        r"^(?:(?:turn|switch)\s+(on|off)\s+(?:the\s+)?(?:flashlight|torch)|(?:turn\s+)?(?:the\s+)?(?:flashlight|torch)\s+(on|off)|(flashlight|torch)\s+(on|off))$",
+        cleaned,
+        re.I,
+    )
+    if m_torch and "toggle_flashlight" in TOOL_MAP:
+        state = next((g for g in m_torch.groups() if g and g.lower() in ("on", "off")), "on")
+        return [{"name": "toggle_flashlight", "arguments": {"state": state.lower()}}]
+
+    # Brightness
+    m_bright = re.match(
+        r"^(?:set|change|adjust|make|put)\s+(?:the\s+)?(?:screen\s+)?brightness\s+(?:to\s+)?(auto|automatic|max(?:imum)?|min(?:imum)?|full|brightest|dim|\d+\s*%?)$",
+        cleaned,
+        re.I,
+    )
+    if not m_bright:
+        m_bright = re.match(r"^(?:screen\s+)?brightness\s+(?:to\s+)?(auto|automatic|max(?:imum)?|min(?:imum)?|\d+\s*%?)$", cleaned, re.I)
+    if m_bright and "set_brightness" in TOOL_MAP:
+        return [{"name": "set_brightness", "arguments": {"level_or_auto": _percent_to_brightness(m_bright.group(1))}}]
+    if re.match(r"^(?:dim|brighten)\s+(?:the\s+)?screen$", lower, re.I) and "set_brightness" in TOOL_MAP:
+        return [{"name": "set_brightness", "arguments": {"level_or_auto": "0" if lower.startswith("dim") else "255"}}]
+
+    # Volume: mute/unmute/set percentage
+    if re.match(r"^(?:mute|silence)\s*(?:the\s+)?(?:media\s+|music\s+)?(?:volume|sound|audio)?$|^(?:set\s+)?(?:media\s+|music\s+)?volume\s+(?:to\s+)?(?:0|zero|mute)$", lower):
+        if "set_volume" in TOOL_MAP:
+            return [{"name": "set_volume", "arguments": {"stream": "music", "level": 0}}]
+    if re.match(r"^(?:unmute|restore)\s*(?:the\s+)?(?:media\s+|music\s+)?(?:volume|sound|audio)?$", lower) and "set_volume" in TOOL_MAP:
+        return [{"name": "set_volume", "arguments": {"stream": "music", "level": 8}}]
+    m_vol = re.match(
+        r"^(?:set|change|adjust|turn|put)\s+(?:the\s+)?(?:media\s+|music\s+)?volume\s+(?:(up|down)\s*)?(?:to\s+)?(\d+\s*%?|max(?:imum)?|min(?:imum)?|full)$",
+        cleaned,
+        re.I,
+    )
+    if not m_vol:
+        m_vol = re.match(
+            r"^(?:set\s+)?(?:media\s+|music\s+)?volume\s+(?:to\s+)?(\d+\s*%?|max(?:imum)?|min(?:imum)?|full)$",
+            cleaned,
+            re.I,
+        )
+    if m_vol and "set_volume" in TOOL_MAP:
+        level_raw = m_vol.group(m_vol.lastindex or 1)
+        return [{"name": "set_volume", "arguments": {"stream": "music", "level": _percent_to_volume(level_raw)}}]
+    m_vol_up = re.match(r"^(?:turn\s+)?(?:volume|sound)\s+(up|down)$|^(increase|decrease|raise|lower)\s+(?:the\s+)?volume$", lower)
+    if m_vol_up and "set_volume" in TOOL_MAP:
+        up = any(g in ("up", "increase", "raise") for g in m_vol_up.groups() if g)
+        return [{"name": "set_volume", "arguments": {"stream": "music", "level": 12 if up else 4}}]
+
+    # Vibrate
+    m_vib = re.match(r"^(?:vibrate|buzz)(?:\s+(?:the\s+|my\s+)?phone)?(?:\s+(?:for\s+)?(\d+)\s*(?:ms|milliseconds?)?)?$", cleaned, re.I)
+    if m_vib and "vibrate_phone" in TOOL_MAP:
+        dur = int(m_vib.group(1)) if m_vib.group(1) else 400
+        return [{"name": "vibrate_phone", "arguments": {"duration_ms": dur}}]
+
+    # Battery
+    if re.match(r"^(?:check|show|tell\s+me|get|what(?:'s|\s+is))?\s*(?:the\s+|my\s+)?(?:battery(?:\s+(?:status|level|percentage))?|charging\s+status)$", lower) and "get_battery_status" in TOOL_MAP:
+        return [{"name": "get_battery_status", "arguments": {}}]
+
+    # Sensors
+    m_sensor = re.match(r"^(?:read|check|show|get)?\s*(?:the\s+|my\s+)?(sensors?|accelerometer|gyroscope|magnetometer|light\s+sensor)$", lower)
+    if m_sensor and "read_sensors" in TOOL_MAP:
+        return [{"name": "read_sensors", "arguments": {"sensor_names": m_sensor.group(1)}}]
+
+    # Photo
+    if re.match(r"^(?:take|capture|snap)\s+(?:a\s+)?(?:photo|picture|pic|selfie)$", lower) and "take_photo" in TOOL_MAP:
+        return [{"name": "take_photo", "arguments": {}}]
+
+    # Recent SMS
+    if re.match(r"^(?:read|check|show|get|list)\s+(?:my\s+)?(?:recent\s+)?(?:sms|texts?|text\s+messages?|messages?)$", lower) and "get_recent_sms" in TOOL_MAP:
+        return [{"name": "get_recent_sms", "arguments": {"limit": 5}}]
+
+    # Contacts
+    m_contact = re.match(r"^(?:search|find|show|check|look\s*up)\s+(?:my\s+)?contacts?(?:\s+(?:for\s+)?(.+))?$", cleaned, re.I)
+    if m_contact and "search_contacts" in TOOL_MAP:
+        return [{"name": "search_contacts", "arguments": {"query": (m_contact.group(1) or "").strip()}}]
+
+    # GPS / location
+    if re.match(r"^(?:where\s+am\s+i|get\s+(?:my\s+)?(?:location|gps)|check\s+(?:my\s+)?(?:location|gps)|gps)$", lower) and "get_gps_location" in TOOL_MAP:
+        return [{"name": "get_gps_location", "arguments": {}}]
+
+    # Clipboard
+    if re.match(r"^(?:get|show|read|paste)\s+(?:the\s+)?clipboard$", lower) and "get_set_clipboard" in TOOL_MAP:
+        return [{"name": "get_set_clipboard", "arguments": {"action": "get"}}]
+    m_clip = re.match(r"^(?:set|write|copy)\s+(?:to\s+)?clipboard\s+(.+)$", cleaned, re.I)
+    if m_clip and "get_set_clipboard" in TOOL_MAP:
+        return [{"name": "get_set_clipboard", "arguments": {"action": "set", "text": m_clip.group(1).strip()}}]
+
+    # Notification
+    m_notif = re.match(r"^(?:send|show|create)\s+(?:a\s+)?notification(?:\s+(?:saying|that|:)?\s*(.+))?$", cleaned, re.I)
+    if m_notif and "send_notification" in TOOL_MAP:
+        return [{"name": "send_notification", "arguments": {"title": "KYROS", "content": (m_notif.group(1) or "Notification").strip()}}]
+
+    # Speak aloud
+    m_say = re.match(r"^(?:say|speak|read\s+aloud)\s+(.+)$", cleaned, re.I)
+    if m_say and "speak_tts" in TOOL_MAP and not re.match(r"^(?:hi|hello|hey)$", m_say.group(1).strip(), re.I):
+        return [{"name": "speak_tts", "arguments": {"text": m_say.group(1).strip()}}]
+
+    # Compound open app + in-app query ("open youtube and search lofi")
+    m_compound = re.match(
+        r"^(?:open|launch|start)\s+(?:the\s+)?([a-z0-9 ._:-]+?)\s+(?:app\s+)?(?:and\s+(?:then\s+)?)?(?:search|find|look\s*up|play|watch)\s+(.+)$",
+        cleaned,
+        re.I,
+    )
+    if m_compound and "open_android_app" in TOOL_MAP:
+        return [{"name": "open_android_app", "arguments": {"app_name": m_compound.group(1).strip(), "query": m_compound.group(2).strip()}}]
+
+    # In-app search/play ("search lofi on youtube", "play song on spotify")
+    m_on = re.match(r"^(?:search|find|look\s*up|play|watch)\s+(.+?)\s+(?:on|in)\s+([a-z0-9 ._:-]+)$", cleaned, re.I)
+    if m_on and "open_android_app" in TOOL_MAP:
+        return [{"name": "open_android_app", "arguments": {"app_name": m_on.group(2).strip(), "query": m_on.group(1).strip()}}]
+
+    # Navigation / maps
+    m_nav = re.match(r"^(?:navigate\s+to|directions\s+to|maps\s+search)\s+(.+)$", cleaned, re.I)
+    if m_nav and "open_android_app" in TOOL_MAP:
+        return [{"name": "open_android_app", "arguments": {"app_name": "maps", "query": m_nav.group(1).strip()}}]
+
+    # Accessibility / on-screen UI actions
+    if re.match(r"^(?:go\s+home|press\s+home|home\s+screen)$", lower) and "forward_to_accessibility_service" in TOOL_MAP:
+        return [{"name": "forward_to_accessibility_service", "arguments": {"instruction": "go home"}}]
+    if re.match(r"^(?:go\s+back|press\s+back|navigate\s+back)$", lower) and "forward_to_accessibility_service" in TOOL_MAP:
+        return [{"name": "forward_to_accessibility_service", "arguments": {"instruction": "go back"}}]
+    if re.match(r"^(?:show\s+)?recent\s+apps$", lower) and "forward_to_accessibility_service" in TOOL_MAP:
+        return [{"name": "forward_to_accessibility_service", "arguments": {"instruction": "recent apps"}}]
+    if re.match(r"^(?:take\s+)?(?:a\s+)?screenshot$", lower) and "forward_to_accessibility_service" in TOOL_MAP:
+        return [{"name": "forward_to_accessibility_service", "arguments": {"instruction": "screenshot"}}]
+    if re.match(r"^(?:lock\s+(?:the\s+)?screen|lock\s+phone)$", lower) and "forward_to_accessibility_service" in TOOL_MAP:
+        return [{"name": "forward_to_accessibility_service", "arguments": {"instruction": "lock screen"}}]
+    if re.match(r"^(?:read|show|get)\s+(?:the\s+)?screen(?:\s+(?:text|content))?$", lower) and "forward_to_accessibility_service" in TOOL_MAP:
+        return [{"name": "forward_to_accessibility_service", "arguments": {"instruction": "read screen"}}]
+    if re.match(r"^scroll\s+(?:down|up)$", lower) and "forward_to_accessibility_service" in TOOL_MAP:
+        return [{"name": "forward_to_accessibility_service", "arguments": {"instruction": cleaned}}]
+    if re.match(r"^(?:tap|click|press|swipe|scroll|type|write)\s+.+$", lower) and "forward_to_accessibility_service" in TOOL_MAP:
+        return [{"name": "forward_to_accessibility_service", "arguments": {"instruction": cleaned}}]
+
+    # Open settings panel ("open settings wifi")
+    m_set = re.match(r"^(?:open\s+)?(?:android\s+)?settings\s+([a-z-]+)$", lower)
+    if m_set and "open_android_app" in TOOL_MAP:
+        return [{"name": "open_android_app", "arguments": {"app_name": "settings", "query": m_set.group(1).strip()}}]
+
+    # Website / URL
+    m_url = re.match(r"^(?:open\s+(?:url|website|site|link)|browse|visit|go\s+to)\s+([^\s]+)$", cleaned, re.I)
+    if m_url and "open_android_app" in TOOL_MAP:
+        return [{"name": "open_android_app", "arguments": {"app_name": "browser", "query": m_url.group(1).strip()}}]
+
+    # Open / launch app or domain
+    m_open = re.match(r"^(?:open|launch|start)\s+(?:the\s+)?([a-zA-Z0-9 ._:/-]{2,64}?)(?:\s+app)?$", cleaned, re.I)
+    if m_open and "open_android_app" in TOOL_MAP:
+        target = m_open.group(1).strip()
+        if re.match(r"^https?://", target, re.I) or (
+            "." in target
+            and not target.startswith(("com.", "org.", "in.", "net.", "ru.", "io.", "me."))
+            and re.match(r"^[a-z0-9.-]+\.[a-z]{2,}(?:/.*)?$", target, re.I)
+        ):
+            return [{"name": "open_android_app", "arguments": {"app_name": "browser", "query": target}}]
+        return [{"name": "open_android_app", "arguments": {"app_name": target, "query": ""}}]
 
     return None
+
+
+def _fast_deterministic_calls(prompt: str) -> Optional[List[Dict[str, Any]]]:
+    """Fast offline NLU fallback so Needle 3 automation works even when the tiny model
+    under-confidently routes common device/UI commands."""
+    clean = _norm_prompt(prompt)
+    if not clean:
+        return None
+    direct = _fast_single_deterministic(clean)
+    if direct:
+        return direct
+
+    # Multi-action device commands ("turn on flashlight and check battery")
+    if not re.match(r"^(?:call|dial|ring|send|save|add|store|open|launch|start)\b", clean, re.I):
+        parts = [p.strip() for p in re.split(r"\s+(?:and\s+then|then|and)\s+", clean, flags=re.I) if p.strip()]
+        if 2 <= len(parts) <= 4:
+            combined: List[Dict[str, Any]] = []
+            for part in parts:
+                one = _fast_single_deterministic(part)
+                if not one:
+                    combined = []
+                    break
+                combined.extend(one)
+            if combined:
+                return combined
+    return None
+
 
 _ENGINE_LOCK = threading.Lock()
 _ENGINE_INSTANCE: Optional[needle.Needle] = None
@@ -197,7 +429,14 @@ def route_and_execute(
         raw_calls: List[Dict[str, Any]] = list(raw.get("function_calls") or [])
         calls = [c for c in raw_calls if _is_tool_relevant(clean, str(c.get("name") or ""))]
         conf = raw.get("confidence")
-        conf_ok = True if conf is None else float(conf) >= float(confidence_threshold)
+        # Small models often emit the right tool with modest confidence. If every
+        # returned call passes the semantic domain guard, accept down to a lower bound.
+        accept_floor = min(float(confidence_threshold), 0.18)
+        conf_ok = True if conf is None else float(conf) >= accept_floor
+        if calls and str(raw.get("type") or "call") == "call":
+            conf_ok = True if conf is None else float(conf) >= accept_floor
+        elif not calls:
+            conf_ok = False
 
     if calls and conf_ok:
         protected = set(protected_tools or [])

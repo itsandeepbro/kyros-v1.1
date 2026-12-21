@@ -18,8 +18,26 @@ let wakeRecognition = null;
 let wakeStream = null;
 let lastWakeTriggerAt = 0;
 let activeAudio = null;
+let audioUnlocked = false;
 let lastSpokenText = "";
 let lastSpokenEndedAt = 0;
+
+function ensureAudioUnlocked() {
+  if (audioUnlocked) return;
+  audioUnlocked = true;
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (Ctx) {
+      const ctx = new Ctx();
+      if (ctx.state === "suspended") ctx.resume().catch(() => {});
+    }
+  } catch {}
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("pointerdown", ensureAudioUnlocked, { once: true, passive: true });
+  window.addEventListener("keydown", ensureAudioUnlocked, { once: true, passive: true });
+}
 
 export function configureVoice({ settings, onSendQuery }) {
   if (settings) voiceSettings = settings;
@@ -60,9 +78,9 @@ function pickNaturalVoice() {
   if (!("speechSynthesis" in window)) return null;
   const voices = window.speechSynthesis.getVoices() || [];
   return (
-    voices.find((v) => /en[-_]?IN/i.test(v.lang) && /natural|neural|prabhat|rishi|heera/i.test(v.name)) ||
-    voices.find((v) => /en[-_]?IN/i.test(v.lang)) ||
-    voices.find((v) => /en[-_](GB|US)/i.test(v.lang) && /natural|neural/i.test(v.name)) ||
+    voices.find((v) => /en[-_]?GB/i.test(v.lang) && /alan|daniel|george|ryan|arthur|natural|neural|male/i.test(v.name)) ||
+    voices.find((v) => /en[-_]?GB/i.test(v.lang)) ||
+    voices.find((v) => /en[-_]?IN/i.test(v.lang) && /natural|neural|prabhat|rishi/i.test(v.name)) ||
     voices.find((v) => /^en/i.test(v.lang)) ||
     null
   );
@@ -79,9 +97,9 @@ function speakBrowser(cleanText) {
       const utter = new SpeechSynthesisUtterance(cleanText.slice(0, 750));
       const voice = pickNaturalVoice();
       if (voice) utter.voice = voice;
-      utter.lang = voice?.lang || "en-IN";
-      utter.rate = 1.02;
-      utter.pitch = 0.98;
+      utter.lang = voice?.lang || "en-GB";
+      utter.rate = 1.04;
+      utter.pitch = 0.90;
       let done = false;
       const finish = (ok) => {
         if (done) return;
@@ -101,14 +119,27 @@ function speakBrowser(cleanText) {
   });
 }
 
-function playAudioBase64(b64, mimeType = "audio/mpeg") {
+function playAudioBase64(b64, mimeType = "audio/wav") {
   return new Promise((resolve) => {
     try {
       stopSpeaking();
-      const audio = new Audio(`data:${mimeType};base64,${b64}`);
+      ensureAudioUnlocked();
+      let srcUrl = `data:${mimeType};base64,${b64}`;
+      let objUrl = "";
+      try {
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        objUrl = URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+        srcUrl = objUrl;
+      } catch {}
+      const audio = new Audio(srcUrl);
       activeAudio = audio;
       const done = (ok) => {
         if (activeAudio === audio) activeAudio = null;
+        if (objUrl) {
+          try { URL.revokeObjectURL(objUrl); } catch {}
+        }
         resolve(ok);
       };
       audio.onended = () => done(true);

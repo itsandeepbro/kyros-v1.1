@@ -48,8 +48,10 @@ from .creations import creations_root, extract_and_save_creation, get_latest_cre
 from .database import KyrosDatabase
 from .mcp_client import mcp_sync_tools, validate_stdio_command
 from .providers import (
+    build_compact_lfm_prompt,
     fetch_provider_models,
     list_all_models_with_status,
+    optimize_prompt_and_route,
     stream_provider_chat,
 )
 from .repo_yt_tools import yt_list_stats
@@ -72,6 +74,7 @@ from .termux_bridge import (
     run_termux_api,
     run_termux_speech_to_text,
     run_termux_tts_speak,
+    stop_audio_playback,
     synthesize_edge_tts,
     synthesize_piper_tts,
     synthesize_piper_wav,
@@ -83,6 +86,28 @@ from .web_search import run_web_search
 
 APP_VERSION = "1.0.0-termux"
 SESSION_TTL_SECONDS = 12 * 3600
+
+# Serialize server-side Piper playback and skip identical duplicate replies fired
+# within a short window (prevents double-speaking when two UI clients trigger TTS).
+_TTS_PLAY_LOCK = threading.Lock()
+_LAST_TTS_SPOKEN: Dict[str, Any] = {"text": "", "at": 0.0}
+
+
+def _speak_piper_server(text: str, out_wav: Optional[Path] = None, dedupe_window: float = 3.0) -> bool:
+    clean = " ".join(str(text or "").split())
+    if not clean:
+        return False
+    now = time.time()
+    with _TTS_PLAY_LOCK:
+        if clean == _LAST_TTS_SPOKEN.get("text") and (now - float(_LAST_TTS_SPOKEN.get("at") or 0.0)) < dedupe_window:
+            return False
+        _LAST_TTS_SPOKEN["text"] = clean
+        _LAST_TTS_SPOKEN["at"] = now
+        wav_path = out_wav or (Path.home() / ".kyros-wake" / "sfx" / "live_tts.wav")
+        res = synthesize_piper_wav(clean, wav_path, jarvis_fx=True)
+        if not res.get("ok"):
+            return False
+        return play_wav_sync(wav_path)
 
 
 class SessionManager:
@@ -552,23 +577,90 @@ class KyrosHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-        # 3. Local offline LFM2.5-230M (127.0.0.1:8080/v1)
+        # 3. Try active cloud provider (or auto-upgraded Gemini) first, then compact local LFM2.5-230M
+        sys_prompt = str(settings.get("system_prompt") or "").strip() or (
+            "You are KYROS (Kairos), an offline-capable J.A.R.V.I.S.-style personal AI assistant "
+            "created by Mr. Sandeep Kumar. Be calm, concise, loyal, and context-aware."
+        )
+        sys_prompt = (
+            f"{sys_prompt} Never apologize with 'Sorry sir, I have...' or fabricate device/channel data — "
+            "answer directly and write any full https:// link completely without shortening."
+        )
+        if source == "voice":
+            sys_prompt = f"{sys_prompt} Answer concisely in 1 to 3 crisp spoken sentences without markdown bullets.".strip()
+
+        active_pid = str(settings.get("active_provider") or "gemini")
+        active_mid = str(settings.get("active_model") or "gemini-3.5-flash-lite")
+        open_url = ""
+        full_url = ""
+        switched_from = ""
+
+        if not reply_text:
+            from .providers import provider_readiness, stream_provider_chat
+            cloud_prov = self.db.get_provider(active_pid) or self.db.get_provider("gemini")
+            gemini_prov = self.db.get_provider("gemini")
+            g_ready = bool(gemini_prov and provider_readiness(gemini_prov, self.secret_store)[0])
+            g_pref_model = active_mid if (active_pid == "gemini" and is_chat_capable_model(active_mid)) else "gemini-3.5-flash-lite"
+            route_opt = optimize_prompt_and_route(
+                message,
+                active_pid,
+                active_mid,
+                gemini_ready=g_ready,
+                gemini_default_model=g_pref_model,
+            )
+            if route_opt["switched"] and gemini_prov:
+                switched_from = f"{active_pid}/{active_mid}"
+                cloud_prov = gemini_prov
+                active_pid = "gemini"
+                active_mid = route_opt["model_id"]
+
+            hud_msgs = list(history) + [{"role": "user", "content": route_opt["optimized_prompt"]}]
+
+            if active_pid != "local-lfm" and cloud_prov:
+                ready, _ = provider_readiness(cloud_prov, self.secret_store)
+                if ready:
+                    c_key = self.secret_store.get_provider_key(str(cloud_prov["id"]))
+                    c_deltas: List[str] = []
+                    try:
+                        for ev in stream_provider_chat(
+                            provider=cloud_prov,
+                            api_key=c_key,
+                            model=active_mid if cloud_prov["id"] == active_pid else "gemini-3.5-flash-lite",
+                            messages=hud_msgs,
+                            system_instruction=sys_prompt,
+                            research=False,
+                        ):
+                            if ev.get("type") == "delta" and ev.get("text"):
+                                c_deltas.append(str(ev["text"]))
+                            elif ev.get("type") == "done":
+                                reply_text = str(ev.get("text") or "").strip()
+                                model_used = str(ev.get("model") or active_mid)
+                            elif ev.get("type") == "error":
+                                error_msg = str(ev.get("error") or "")
+                        if not reply_text and c_deltas:
+                            reply_text = "".join(c_deltas).strip()
+                            model_used = active_mid
+                    except Exception as exc:
+                        error_msg = str(exc)
+
+        # 4. Local offline LFM2.5-230M fallback (compact prompt prevents 230M confusion)
         if not reply_text:
             from .providers import stream_openai_compat_chat
             lfm_prov = self.db.get_provider("local-lfm") or {}
             base_url = str(lfm_prov.get("base_url") or "http://127.0.0.1:8080/v1")
-            sys_prompt = str(settings.get("system_prompt") or "")
-            if source == "voice":
-                sys_prompt = f"{sys_prompt} Answer concisely in 1 to 3 crisp spoken sentences without markdown bullets.".strip()
-            msgs = list(history) + [{"role": "user", "content": message}]
+            lfm_sys = build_compact_lfm_prompt(
+                extra_fact=f"Time: {datetime.now().strftime('%Y-%m-%d %H:%M')}.",
+                voice_mode=(source == "voice"),
+            )
+            lfm_msgs = list(history)[-6:] + [{"role": "user", "content": message}]
             deltas: List[str] = []
             try:
                 for ev in stream_openai_compat_chat(
                     base_url,
                     "",
                     "lfm2.5-230m",
-                    msgs,
-                    system_instruction=sys_prompt,
+                    lfm_msgs,
+                    system_instruction=lfm_sys,
                     provider_name="Local LFM2.5-230M",
                     timeout=35.0,
                 ):
@@ -576,12 +668,16 @@ class KyrosHandler(BaseHTTPRequestHandler):
                         deltas.append(str(ev["text"]))
                     elif ev.get("type") == "done" and ev.get("text"):
                         reply_text = str(ev["text"]).strip()
+                        model_used = "lfm2.5-230m"
                     elif ev.get("type") == "error":
-                        error_msg = str(ev.get("error") or "Local LFM2.5-230M error.")
+                        lfm_err = str(ev.get("error") or "Local LFM2.5-230M error.")
+                        error_msg = f"{error_msg} | {lfm_err}".strip(" |")
                 if not reply_text and deltas:
                     reply_text = "".join(deltas).strip()
+                    model_used = "lfm2.5-230m"
             except Exception as exc:
-                error_msg = f"Offline AI server (LFM2.5-230M) is not reachable: {exc}"
+                lfm_err = f"Offline AI server (LFM2.5-230M) is not reachable: {exc}"
+                error_msg = f"{error_msg} | {lfm_err}".strip(" |")
 
         if not reply_text:
             err = error_msg or "Offline AI server (LFM2.5-230M at 127.0.0.1:8080) is not running."
@@ -590,28 +686,40 @@ class KyrosHandler(BaseHTTPRequestHandler):
             self._json({"ok": False, "error": err, "you": message, "kyros": err, "conversation_id": conv_id, "source": source}, status=503)
             return
 
-        self.db.add_message(conv_id, "assistant", reply_text, model_used=model_used, meta={"source": source})
+        hud_meta: Dict[str, Any] = {"source": source}
+        if switched_from:
+            hud_meta["switched_from"] = switched_from
+        saved_app = extract_and_save_creation(self.cfg.data_dir, reply_text, message)
+        if saved_app and saved_app.get("saved"):
+            open_url = saved_app["url"]
+            full_url = f"http://127.0.0.1:{self.cfg.port}{open_url}"
+            reply_text = f"{saved_app['clean_reply']}\n{full_url}"
+            hud_meta["tool_result"] = {"output": {"open_url": open_url, "full_url": full_url, "app": saved_app["filename"]}}
+
+        self.db.add_message(conv_id, "assistant", reply_text, model_used=model_used, meta=hud_meta)
         self._write_hud_exchange(message, reply_text, mode="IDLE")
 
         if trigger_tts:
             try:
                 tmp_wav = Path.home() / ".kyros-wake" / "hud_reply.wav"
-                p_res = synthesize_piper_wav(reply_text, tmp_wav, jarvis_fx=True)
-                if p_res.get("ok"):
-                    play_wav_sync(tmp_wav)
-                else:
-                    subprocess.Popen(["termux-tts-speak", reply_text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                _speak_piper_server(reply_text, tmp_wav)
             except Exception:
                 pass
 
-        self._json({
+        resp_payload: Dict[str, Any] = {
             "ok": True,
             "conversation_id": conv_id,
             "source": source,
             "model": model_used,
             "you": message,
             "kyros": reply_text,
-        })
+        }
+        if open_url:
+            resp_payload["open_url"] = open_url
+            resp_payload["full_url"] = full_url
+        if switched_from:
+            resp_payload["switched_from"] = switched_from
+        self._json(resp_payload)
 
     def _write_hud_exchange(self, you_txt: str, kyros_txt: str, mode: str = "IDLE") -> None:
         wake_dir = Path.home() / ".kyros-wake"
@@ -1043,7 +1151,7 @@ class KyrosHandler(BaseHTTPRequestHandler):
                     title=str(body.get("title") or "New conversation"),
                     project_id=body.get("project_id") or None,
                     agent_id=str(body.get("agent_id") or settings.get("active_agent") or "maya"),
-                    model_id=str(body.get("model_id") or settings.get("active_model") or "gemini-4-hydrogen"),
+                    model_id=str(body.get("model_id") or settings.get("active_model") or "gemini-3.5-flash-lite"),
                     pinned=bool(body.get("pinned")),
                 )
                 self._json({"ok": True, "conversation": conv}, status=201)
@@ -1270,6 +1378,11 @@ class KyrosHandler(BaseHTTPRequestHandler):
             self._json(res)
             return
 
+        if path == "/api/tts/stop" and method == "POST":
+            stop_audio_playback()
+            self._json({"ok": True})
+            return
+
         if path == "/api/tts" and method == "POST":
             settings = db.get_all_settings()
             text = str(body.get("text") or "").strip()
@@ -1290,36 +1403,25 @@ class KyrosHandler(BaseHTTPRequestHandler):
                 if edge_res.get("ok"):
                     self._json(edge_res)
                     return
-            if not client_online or mode == "force_termux":
-                t_res = run_termux_tts_speak(
-                    text=text,
-                    engine=str(body.get("engine") or settings.get("tts_engine") or ""),
-                    pitch=body.get("pitch"),
-                    rate=body.get("rate"),
-                )
-                if t_res.get("ok"):
-                    self._json({"ok": True, "engine": "termux-tts-speak"})
-                    return
+            # No termux-tts-speak fallback: Piper is the installed J.A.R.V.I.S. voice.
             self._json({"ok": True, "engine": "browser", "fallback": "browser"})
             return
 
         if path == "/api/voice/tts" and method == "POST":
             settings = db.get_all_settings()
             mode = str(settings.get("voice_engine_mode") or "auto")
-            client_online = bool(body.get("client_online", True))
+            text = str(body.get("text") or "").strip()
+            if not text:
+                self._json({"ok": False, "error": "Text is required for TTS."})
+                return
             if mode == "browser_only":
                 self._error(409, "Browser-only voice mode is active.")
                 return
-            if mode == "auto" and client_online:
-                self._error(409, "Online mode active: Termux TTS is used only when offline (or set Voice Mode to Force Termux in Settings).")
+            piper_res = synthesize_piper_tts(text, jarvis_fx=True)
+            if piper_res.get("ok"):
+                self._json(piper_res)
                 return
-            res = run_termux_tts_speak(
-                text=str(body.get("text") or ""),
-                engine=str(body.get("engine") or settings.get("tts_engine") or ""),
-                pitch=body.get("pitch"),
-                rate=body.get("rate"),
-            )
-            self._json(res, status=200 if res.get("ok") else 400)
+            self._json({"ok": False, "error": piper_res.get("error") or "Piper TTS unavailable."}, status=400)
             return
 
         if path == "/api/automation/apps" and method == "GET":
@@ -1802,10 +1904,10 @@ class KyrosHandler(BaseHTTPRequestHandler):
         settings = self.db.get_all_settings()
         conv_id = str(body.get("conversation_id") or "").strip()
         agent_id = str(body.get("agent_id") or settings.get("active_agent") or "maya")
-        model_id = str(body.get("model_id") or settings.get("active_model") or "gemini-4-hydrogen")
+        model_id = str(body.get("model_id") or settings.get("active_model") or "gemini-3.5-flash-lite")
         provider = str(body.get("provider") or settings.get("active_provider") or "gemini")
         if provider == "gemini" and not is_chat_capable_model(model_id):
-            model_id = "gemini-4-hydrogen"
+            model_id = "gemini-3.5-flash-lite"
         lower_msg = message.lower()
         is_research_cmd = lower_msg.startswith("/research ") or lower_msg.startswith("/search ")
         research_mode = bool(body.get("research")) or agent_id == "research" or is_research_cmd
@@ -1916,6 +2018,7 @@ class KyrosHandler(BaseHTTPRequestHandler):
 
         sys_parts = [
             persona,
+            "NEVER begin with 'Sorry sir, I have...' apologies or invent excuses, fake metrics, or fake URLs. Include full https:// URLs when sharing links.",
             f"Current local time: {now_local}. Termux/Android device RAM free: {ram_avail_gb}/{ram_tot_gb}, storage free: {disk_avail_gb}.",
             "You have access to Termux & Needle/Artemis tools (`open <app>`, `search <query> on <app>`, `device info`, `battery`, `study progress`, `text hierarchy`, `git status`, `ls`, `read file <path>`). Never fabricate device data, file contents, or web sources.",
             "When the user asks you to make, create, build, refine, or run an interactive web app, game, or UI, output ONE complete self-contained HTML file (`<!DOCTYPE html>...</html>` with inline CSS and JS) inside a single ```html code block starting with `<!-- kyros-app: name.html -->`. KYROS will save and run it live automatically.",
@@ -1960,63 +2063,108 @@ class KyrosHandler(BaseHTTPRequestHandler):
         if research_mode:
             sys_parts.append("Research mode is active: ground factual claims in search results and clearly distinguish verified facts from analysis.")
 
-        turn_messages = history + [{"role": "user", "content": message}]
-        system_instruction = " ".join(sys_parts)
-
         prov_obj = self.db.get_provider(provider) or self.db.get_provider("gemini")
         prov_id = str(prov_obj["id"])
         prov_key = self.secret_store.get_provider_key(prov_id)
 
-        def _consume_provider_stream(target_prov: Dict[str, Any], target_key: str, target_model: str, prefix_notice: str = "") -> Tuple[bool, Optional[str]]:
+        from .providers import provider_readiness
+        gemini_prov = self.db.get_provider("gemini")
+        g_ready = bool(gemini_prov and provider_readiness(gemini_prov, self.secret_store)[0])
+        route_opt = optimize_prompt_and_route(
+            message,
+            prov_id,
+            model_id,
+            gemini_ready=g_ready,
+            gemini_default_model="gemini-3.5-flash-lite",
+        )
+        switched_from = ""
+        if route_opt["switched"] and gemini_prov and not is_research_cmd:
+            switched_from = f"{prov_id}/{model_id}"
+            prov_obj = gemini_prov
+            prov_id = "gemini"
+            prov_key = self.secret_store.get_provider_key("gemini")
+            model_id = route_opt["model_id"]
+
+        cloud_system_instruction = " ".join(sys_parts)
+        lfm_system_instruction = build_compact_lfm_prompt(
+            extra_fact=f"Time: {now_local}. Free RAM: {ram_avail_gb}.",
+            voice_mode=False,
+        )
+        turn_messages = history + [{"role": "user", "content": route_opt["optimized_prompt"]}]
+
+        def _consume_provider_stream(
+            target_prov: Dict[str, Any],
+            target_key: str,
+            target_model: str,
+            fallback_from: str = "",
+        ) -> Tuple[bool, Optional[str]]:
+            is_lfm_target = str(target_prov.get("id") or "") == "local-lfm"
+            chosen_sys = lfm_system_instruction if is_lfm_target else cloud_system_instruction
+            chosen_msgs = (history[-6:] + [{"role": "user", "content": message}]) if is_lfm_target else turn_messages
             stream = stream_provider_chat(
                 provider=target_prov,
                 api_key=target_key,
                 model=target_model,
-                messages=turn_messages,
-                system_instruction=system_instruction,
+                messages=chosen_msgs,
+                system_instruction=chosen_sys,
                 research=research_mode,
                 search_provider=str(settings.get("search_provider") or "auto"),
                 search_base_url=str(settings.get("search_base_url") or ""),
                 search_api_key=self.secret_store.get_key("search_api_key"),
             )
             emitted_any = False
-            sent_prefix = False
             for ev in stream:
                 etype = ev.get("type")
                 if etype == "delta":
                     emitted_any = True
-                    if prefix_notice and not sent_prefix:
-                        sent_prefix = True
-                        self._sse_emit("delta", {"text": prefix_notice})
                     self._sse_emit("delta", {"text": ev["text"]})
                 elif etype == "sources":
                     self._sse_emit("sources", ev)
                 elif etype == "error":
                     return emitted_any, str(ev["error"])
                 elif etype == "done":
-                    final_txt = f"{prefix_notice}{ev['text']}" if prefix_notice else ev["text"]
+                    final_txt = ev["text"]
                     meta_out: Dict[str, Any] = {
                         "sources": ev.get("sources") or [],
                         "queries": ev.get("queries") or [],
                         "research_status": ev.get("research_status") or "none",
                     }
+                    if fallback_from:
+                        meta_out["fallback_from"] = fallback_from
+                    if switched_from:
+                        meta_out["switched_from"] = switched_from
                     saved_app = extract_and_save_creation(self.cfg.data_dir, final_txt, message)
                     if saved_app and saved_app.get("saved"):
-                        final_txt = saved_app["clean_reply"]
-                        tool_out = {"output": {"open_url": saved_app["url"], "app": saved_app["filename"]}}
+                        full_app_url = f"http://127.0.0.1:{self.cfg.port}{saved_app['url']}"
+                        final_txt = f"{saved_app['clean_reply']}\n{full_app_url}"
+                        tool_out = {"output": {"open_url": saved_app["url"], "full_url": full_app_url, "app": saved_app["filename"]}}
                         meta_out["tool_result"] = tool_out
                         self._sse_emit("tool", {"tool": "creation_runner", "result": tool_out})
                     self.db.add_message(conv_id, "assistant", final_txt, model_used=ev.get("model") or target_model, meta=meta_out)
-                    self._sse_emit("done", {"conversation_id": conv_id, **ev, "text": final_txt, **({"tool_result": meta_out["tool_result"]} if "tool_result" in meta_out else {})})
+                    self._sse_emit(
+                        "done",
+                        {
+                            "conversation_id": conv_id,
+                            **ev,
+                            "text": final_txt,
+                            **({"fallback_from": fallback_from} if fallback_from else {}),
+                            **({"switched_from": switched_from} if switched_from else {}),
+                            **({"tool_result": meta_out["tool_result"]} if "tool_result" in meta_out else {}),
+                        },
+                    )
                     return True, None
-            return emitted_any, None
+            return emitted_any, (None if emitted_any else "Provider ended without returning a response.")
 
         done_ok, err_msg = _consume_provider_stream(prov_obj, prov_key, model_id)
         if err_msg and not done_ok and prov_id != "local-lfm":
             lfm_prov = self.db.get_provider("local-lfm")
             if lfm_prov:
-                notice = f"[{prov_obj['name']} ({model_id}) unavailable: {err_msg} — answering offline with LFM2.5-230M]\n\n"
-                lfm_done, lfm_err = _consume_provider_stream(lfm_prov, "", "LFM2.5-230M-Q4_K_M.gguf", prefix_notice=notice)
+                lfm_done, lfm_err = _consume_provider_stream(
+                    lfm_prov,
+                    "",
+                    "LFM2.5-230M-Q4_K_M.gguf",
+                    fallback_from=f"{prov_obj['name']} ({model_id})",
+                )
                 if lfm_done and not lfm_err:
                     return
         if err_msg:

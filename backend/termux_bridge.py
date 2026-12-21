@@ -322,15 +322,89 @@ def _find_whisper_model() -> Optional[Path]:
     return None
 
 
+_WHISPER_PROMPT = "Kyros, Jarvis, sir. Commands: open app, battery status, what time is it, set timer."
+
+_WHISPER_HALLUCINATIONS = {
+    "you",
+    "thank you",
+    "thank you.",
+    "thanks",
+    "thanks for watching",
+    "thank you for watching",
+    "bye",
+    "bye.",
+    "hmm",
+    "uh",
+    "um",
+    "now",
+    "i",
+    "the",
+    "a",
+    "okay",
+    "ok",
+    "so",
+    "yes",
+    "no",
+    "yeah",
+    "huh",
+    "ah",
+    "oh",
+    "please subscribe",
+    "subscribe",
+    "silence",
+    "music",
+    "blank_audio",
+}
+
+_WHISPER_REPEAT_RE = re.compile(r"\b(.{3,80}?)((?:\s+\1\b){1,})", re.IGNORECASE)
+
+
 def _clean_whisper_transcript(raw: str) -> str:
     txt = str(raw or "")
-    # Strip Whisper non-speech marker tags and timestamps
-    txt = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", txt)
+    # Strip Whisper non-speech marker tags, brackets, and timestamps
+    txt = re.sub(r"\[[^\]]*\]|\([^)]*\)|<\|[^|]*\|>", " ", txt)
     txt = " ".join(txt.split()).strip()
-    if txt.lower() in ("you", "thank you", "thanks", "bye", "hmm", "uh"):
-        # Single-word idle noise hallucinations from whisper on near-silence
-        return txt if len(txt) > 3 else ""
+    if not txt:
+        return ""
+    norm = txt.lower().strip(" .,!?:;\"'")
+    if norm in _WHISPER_HALLUCINATIONS:
+        # Idle noise / boilerplate hallucination from whisper on near-silence
+        return ""
+    # Collapse looped hallucinations like "open app open app open app"
+    prev = None
+    while prev != txt:
+        prev = txt
+        txt = _WHISPER_REPEAT_RE.sub(r"\1", txt)
+    txt = " ".join(txt.split()).strip()
+    if txt.lower().strip(" .,!?:;\"'") in _WHISPER_HALLUCINATIONS:
+        return ""
     return txt
+
+
+def stop_audio_playback() -> None:
+    """Stop any active Piper/paplay/legacy Termux TTS playback so replies never overlap or repeat."""
+    for pat in ("paplay", "play", "piper", "termux-tts-speak"):
+        try:
+            subprocess.run(
+                ["pkill", "-x", pat],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+        except Exception:
+            pass
+    # Termux TTS wrapper may run as a script/process with a longer cmdline
+    try:
+        subprocess.run(
+            ["pkill", "-f", "termux-tts-speak"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+        )
+    except Exception:
+        pass
 
 
 def transcribe_wav_whisper(wav_path: Path, timeout: float = 12.0) -> Dict[str, Any]:
@@ -344,14 +418,20 @@ def transcribe_wav_whisper(wav_path: Path, timeout: float = 12.0) -> Dict[str, A
         parsed = urllib.request.urlparse(whisper_url)
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or 8086
-        with socket.create_connection((host, port), timeout=0.15):
+        with socket.create_connection((host, port), timeout=0.4):
             pass
         boundary = f"----KyrosWhisper{uuid.uuid4().hex}"
         wav_bytes = wav_path.read_bytes()
         parts: List[bytes] = []
+        # Greedy, deterministic decoding with tiny.en: no temperature fallback,
+        # no timestamps, non-speech suppression, and a short domain prompt.
         for k, v in (
+            ("language", "en"),
             ("temperature", "0.0"),
-            ("temperature_inc", "0.2"),
+            ("temperature_inc", "0.0"),
+            ("no_timestamps", "true"),
+            ("suppress_non_speech", "true"),
+            ("prompt", _WHISPER_PROMPT),
             ("response_format", "json"),
         ):
             parts.append(
@@ -383,7 +463,12 @@ def transcribe_wav_whisper(wav_path: Path, timeout: float = 12.0) -> Dict[str, A
     model = _find_whisper_model()
     if cli and model:
         res = _run_argv(
-            [cli, "-m", str(model), "-f", str(wav_path), "-nt", "-np", "-t", "4", "-l", "en"],
+            [
+                cli, "-m", str(model), "-f", str(wav_path),
+                "-nt", "-np", "-t", "4", "-l", "en",
+                "-nf", "-sns", "-bs", "1", "-bo", "1",
+                "--prompt", _WHISPER_PROMPT,
+            ],
             timeout=max(12.0, timeout),
         )
         if res.get("ok"):
@@ -622,13 +707,14 @@ def synthesize_piper_tts(text: str, jarvis_fx: bool = True) -> Dict[str, Any]:
 
 def play_wav_sync(wav_path: Path, timeout: float = 25.0) -> bool:
     """Play a WAV file cleanly via PulseAudio OpenSL_ES_sink (blocking until playback completes)."""
-    if not wav_path.is_file():
+    if not wav_path.is_file() or wav_path.stat().st_size <= 44:
         return False
     subprocess.run(["pulseaudio", "--start", "--exit-idle-time=-1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    stop_audio_playback()
     paplay = shutil.which("paplay")
     play_bin = shutil.which("play")
     if paplay:
-        cmd = [paplay, "--device=OpenSL_ES_sink", str(wav_path)]
+        cmd = [paplay, "--device=OpenSL_ES_sink", "--client-name=kyros-tts", str(wav_path)]
     elif play_bin:
         cmd = [play_bin, "-q", str(wav_path)]
     else:

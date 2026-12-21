@@ -697,6 +697,24 @@ def plan_ui_steps(task: str, hierarchy_xml: str = "") -> Dict[str, Any]:
     steps: List[Dict[str, Any]] = []
     requires_approval = False
 
+    # Keep single-app in-app searches as ONE step ("open youtube and search lofi").
+    whole_route = needle3_route_command(clean)
+    if whole_route and whole_route.get("tool_id") == "artemis_in_app_query" and re.match(
+        r"^(?:open|launch|start)\s+", clean, flags=re.IGNORECASE
+    ):
+        return {
+            "ok": True,
+            "task": clean,
+            "hierarchy_nodes_inspected": len(nodes),
+            "requires_approval": False,
+            "steps": [{
+                "step": 1,
+                "action": whole_route["tool_id"],
+                "params": whole_route["params"],
+                "requires_approval": False,
+            }],
+        }
+
     # Split compound natural-language tasks ("open youtube and search lofi", "then ...")
     clauses = [c.strip() for c in re.split(r"\s+(?:and\s+then|then|and)\s+", clean, flags=re.IGNORECASE) if c.strip()]
     for idx, clause in enumerate(clauses, start=1):

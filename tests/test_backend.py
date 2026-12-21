@@ -422,11 +422,14 @@ class KyrosV1Tests(unittest.TestCase):
     def test_voice_offline_only_guard_and_needle3_artemis_hierarchy(self):
         auth = self._pair_cookie()
 
-        # Termux STT / TTS MUST be refused when online in default 'auto' mode
+        # Termux STT MUST be refused when online in default 'auto' mode
         st, _, raw = self._req("/api/voice/stt", "POST", {"client_online": True}, headers=auth)
         self.assertEqual(st, 409)
-        st, _, raw = self._req("/api/voice/tts", "POST", {"text": "Hello", "client_online": True}, headers=auth)
-        self.assertEqual(st, 409)
+        # TTS now prefers installed Piper J.A.R.V.I.S. voice (works online and offline)
+        with patch("backend.server.synthesize_piper_tts", return_value={"ok": True, "engine": "piper", "voice": "en_GB-alan-medium", "mime_type": "audio/wav", "audio_base64": "UklGRg=="}):
+            st, _, raw = self._req("/api/voice/tts", "POST", {"text": "Hello", "client_online": True}, headers=auth)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["engine"], "piper")
 
         # Works cleanly when offline (`client_online: False`)
         with patch("backend.server.run_termux_speech_to_text", return_value={"ok": True, "text": "open settings", "source": "termux-speech-to-text"}):
@@ -434,10 +437,11 @@ class KyrosV1Tests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(stt_raw)["text"], "open settings")
 
-        with patch("backend.server.run_termux_tts_speak", return_value={"ok": True, "source": "termux-tts-speak", "exit_code": 0}):
+        with patch("backend.server.synthesize_piper_tts", return_value={"ok": True, "engine": "piper", "voice": "en_GB-alan-medium", "mime_type": "audio/wav", "audio_base64": "UklGRg=="}):
             st, _, tts_raw = self._req("/api/voice/tts", "POST", {"text": "Ready offline", "client_online": False}, headers=auth)
         self.assertEqual(st, 200)
         self.assertTrue(json.loads(tts_raw)["ok"])
+        self.assertEqual(json.loads(tts_raw)["engine"], "piper")
 
         # Needle 3 offline routing
         n3 = classify_chat_command("open youtube and search class 10 reflection")
@@ -692,11 +696,10 @@ class KyrosV1Tests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(raw)["engine"], "edge-tts")
 
-        with patch("backend.server.synthesize_piper_tts", return_value={"ok": False, "error": "disabled"}), \
-             patch("backend.server.run_termux_tts_speak", return_value={"ok": True, "source": "termux-tts-speak", "exit_code": 0}):
+        with patch("backend.server.synthesize_piper_tts", return_value={"ok": False, "error": "disabled"}):
             st, _, raw = self._req("/api/tts", "POST", {"text": "Offline ready.", "client_online": False}, headers=auth)
         self.assertEqual(st, 200)
-        self.assertEqual(json.loads(raw)["engine"], "termux-tts-speak")
+        self.assertEqual(json.loads(raw)["fallback"], "browser")
 
         with patch("backend.server.synthesize_piper_tts", return_value={"ok": False, "error": "disabled"}), \
              patch("backend.server.synthesize_edge_tts", return_value={"ok": False, "error": "missing"}):
@@ -933,6 +936,120 @@ class KyrosV1Tests(unittest.TestCase):
         d_yes = json.loads(r_yes)
         self.assertEqual(d_yes["model"], "approval-executed")
         self.assertIn("Calling Mom", d_yes["kyros"])
+
+    def test_gemini_model_failover_and_hud_cloud_routing(self):
+        from backend.providers import is_chat_capable_model, stream_provider_chat
+
+        self.assertFalse(is_chat_capable_model("lyria-4"))
+        self.assertFalse(is_chat_capable_model("antigravity-preview-latest"))
+        self.assertFalse(is_chat_capable_model("deep-research-preview-04-2026"))
+        self.assertFalse(is_chat_capable_model("gemini-live-1"))
+        self.assertTrue(is_chat_capable_model("gemini-3.5-flash-lite"))
+
+        # Automatic same-provider Gemini model failover on 503 -> working Flash-Lite
+        http_503 = urllib.error.HTTPError(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:streamGenerateContent",
+            503,
+            "Service Unavailable",
+            {},
+            io.BytesIO(b'{"error":{"code":503,"message":"Model unavailable"}}'),
+        )
+        ok_sse = FakeSSEResponse([b'data: {"candidates":[{"content":{"parts":[{"text":"Online via Flash-Lite, sir."}]}}]}\n\n'])
+        g_prov = self.ctx["db"].get_provider("gemini")
+        with patch("urllib.request.urlopen", side_effect=[http_503, ok_sse]):
+            evs = list(stream_provider_chat(g_prov, "AIzaFakeKey123", "gemini-3.8-flash", [{"role": "user", "content": "status"}]))
+        done_ev = [e for e in evs if e.get("type") == "done"][0]
+        self.assertEqual(done_ev["text"], "Online via Flash-Lite, sir.")
+        self.assertEqual(done_ev["model"], "gemini-3.5-flash-lite")
+
+        # Auth error (HTTP 401) must not retry fallback models
+        http_401 = urllib.error.HTTPError(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:streamGenerateContent",
+            401,
+            "Unauthorized",
+            {},
+            io.BytesIO(b'{"error":{"code":401,"message":"API key not valid."}}'),
+        )
+        with patch("urllib.request.urlopen", side_effect=[http_401]):
+            evs_401 = list(stream_provider_chat(g_prov, "AIzaBad", "gemini-3.8-flash", [{"role": "user", "content": "hi"}]))
+        self.assertEqual(evs_401[0]["type"], "error")
+        self.assertIn("401", evs_401[0]["error"])
+
+        # /api/hud/ask routes through configured Gemini provider before falling back to local-lfm
+        self.ctx["secret_store"].set_key("gemini_api_key", "AIzaFakeKeyForHudTest123")
+        with patch("backend.providers.stream_gemini_chat", return_value=iter([
+            {"type": "delta", "text": "Gemini HUD reply, sir."},
+            {"type": "done", "text": "Gemini HUD reply, sir.", "model": "gemini-3.5-flash-lite", "sources": [], "queries": [], "research_status": "none"},
+        ])):
+            st, _, raw = self._req("/api/hud/ask", "POST", {"message": "explain photosynthesis briefly", "source": "text"})
+        self.assertEqual(st, 200)
+        d = json.loads(raw)
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["kyros"], "Gemini HUD reply, sir.")
+        self.assertEqual(d["model"], "gemini-3.5-flash-lite")
+
+    def test_phase2_3_prompt_optimizer_clean_failover_tts_and_hud_creations(self):
+        from backend.providers import build_compact_lfm_prompt, optimize_prompt_and_route
+
+        # 1. Compact LFM2.5-230M prompt stays brief and explicitly suppresses apology excuses
+        compact = build_compact_lfm_prompt(extra_fact="Time: 15:40.", voice_mode=True)
+        self.assertLessEqual(len(compact.split()), 65)
+        self.assertIn("Sorry sir, I have", compact)
+
+        # 2. Intent-aware Small -> Cloud switching & automatic prompt optimization
+        up = optimize_prompt_and_route("make a neon calculator website", "local-lfm", "lfm2.5-230m", gemini_ready=True)
+        self.assertTrue(up["switched"])
+        self.assertEqual(up["provider_id"], "gemini")
+        self.assertEqual(up["model_id"], "gemini-3.5-flash-lite")
+        self.assertIn("kyros-app:", up["optimized_prompt"])
+
+        stay = optimize_prompt_and_route("hello kyros", "local-lfm", "lfm2.5-230m", gemini_ready=True)
+        self.assertFalse(stay["switched"])
+        self.assertEqual(stay["provider_id"], "local-lfm")
+
+        # 3. /api/hud/ask extracts HTML app creations and returns full_url without raw code fences
+        html_reply = "Here is your neon clock.\n```html\n<!-- kyros-app: neon_clock.html -->\n<!DOCTYPE html><html><body><h1>Clock</h1></body></html>\n```"
+        self.ctx["secret_store"].set_key("gemini_api_key", "AIzaFakeKeyHudCreation")
+        with patch("backend.providers.stream_gemini_chat", return_value=iter([
+            {"type": "done", "text": html_reply, "model": "gemini-3.5-flash-lite", "sources": [], "queries": [], "research_status": "none"},
+        ])):
+            st, _, raw = self._req("/api/hud/ask", "POST", {"message": "make a neon clock web app", "source": "text"})
+        self.assertEqual(st, 200)
+        d = json.loads(raw)
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["open_url"], "/creations/neon_clock.html")
+        self.assertTrue(d["full_url"].endswith("/creations/neon_clock.html"))
+        self.assertIn("/creations/neon_clock.html", d["kyros"])
+
+        # 4. Offline failover in /api/chat/stream keeps spoken reply clean (badge goes in meta fallback_from)
+        auth_hdrs = self._pair_cookie()
+        conv = self.ctx["db"].create_conversation(title="Failover Clean Test")
+        with (
+            patch("backend.providers.stream_gemini_chat", side_effect=lambda *a, **k: iter([{"type": "error", "error": "HTTP 503: down"}])),
+            patch("backend.providers.stream_openai_compat_chat", side_effect=lambda *a, **k: iter([
+                {"type": "delta", "text": "Offline systems ready, sir."},
+                {"type": "done", "text": "Offline systems ready, sir.", "model": "lfm2.5-230m"},
+            ])),
+        ):
+            st_c, _, raw_c = self._req(
+                "/api/chat/stream",
+                "POST",
+                {"conversation_id": conv["id"], "message": "status check", "provider": "gemini", "model_id": "gemini-3.5-flash-lite"},
+                headers=auth_hdrs,
+            )
+        self.assertEqual(st_c, 200)
+        self.assertNotIn("answering offline with LFM2.5-230M]", raw_c)
+        self.assertIn("Offline systems ready, sir.", raw_c)
+        self.assertIn('"fallback_from": "Google Gemini (gemini-3.5-flash-lite)"', raw_c)
+
+        # 5. /api/tts prefers installed Piper voice over fallback engines
+        with patch("backend.server.synthesize_piper_tts", return_value={"ok": True, "engine": "piper", "voice": "en_GB-alan-medium", "mime_type": "audio/wav", "audio_base64": "UklGRg=="}):
+            st_t, _, raw_t = self._req("/api/tts", "POST", {"text": "Ready, sir.", "client_online": True}, headers=auth_hdrs)
+        self.assertEqual(st_t, 200)
+        dt = json.loads(raw_t)
+        self.assertTrue(dt["ok"])
+        self.assertEqual(dt["engine"], "piper")
+        self.assertEqual(dt["voice"], "en_GB-alan-medium")
 
 
 if __name__ == "__main__":

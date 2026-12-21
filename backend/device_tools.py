@@ -433,6 +433,7 @@ def open_android_app(app_name: str, query: str = "") -> Dict[str, Any]:
     low_name = str(app_name or "").strip().lower()
     open_url = ""
     launch_intent_url = f"intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package={pkg};end"
+    settings_action = ""
 
     if clean_q:
         enc_q = urllib.parse.quote_plus(clean_q)
@@ -453,6 +454,24 @@ def open_android_app(app_name: str, query: str = "") -> Dict[str, Any]:
             launch_intent_url = f"intent://www.google.com/search?q={enc_q}#Intent;scheme=https;package={pkg};end"
         elif pkg == "ai.antigem" or low_name in ("antigem", "antiterm"):
             launch_intent_url = f"intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package={pkg};S.kyros_task={urllib.parse.quote(clean_q)};end"
+        elif pkg == "com.android.settings" or low_name in ("settings", "android settings"):
+            settings_map = {
+                "wifi": "android.settings.WIFI_SETTINGS",
+                "wi-fi": "android.settings.WIFI_SETTINGS",
+                "bluetooth": "android.settings.BLUETOOTH_SETTINGS",
+                "display": "android.settings.DISPLAY_SETTINGS",
+                "sound": "android.settings.SOUND_SETTINGS",
+                "battery": "android.settings.BATTERY_SAVER_SETTINGS",
+                "apps": "android.settings.APPLICATION_SETTINGS",
+                "storage": "android.settings.INTERNAL_STORAGE_SETTINGS",
+                "accessibility": "android.settings.ACCESSIBILITY_SETTINGS",
+                "location": "android.settings.LOCATION_SOURCE_SETTINGS",
+                "data": "android.settings.DATA_USAGE_SETTINGS",
+                "hotspot": "android.settings.TETHER_SETTINGS",
+            }
+            settings_action = settings_map.get(clean_q.lower(), "")
+            if settings_action:
+                launch_intent_url = f"intent:#Intent;action={settings_action};package={pkg};end"
 
     # Resolve launcher component offline first
     comp = None
@@ -468,7 +487,9 @@ def open_android_app(app_name: str, query: str = "") -> Dict[str, Any]:
                 break
 
     am_bin = "termux-am" if _resolve_bin("termux-am") else "am"
-    if clean_q and open_url:
+    if settings_action:
+        argv = [am_bin, "start", "--user", "0", "-a", settings_action, "-p", pkg]
+    elif clean_q and open_url:
         argv = [am_bin, "start", "--user", "0", "-a", "android.intent.action.VIEW", "-d", open_url, "-p", pkg]
     elif comp:
         argv = [am_bin, "start", "--user", "0", "-n", comp]
@@ -485,6 +506,7 @@ def open_android_app(app_name: str, query: str = "") -> Dict[str, Any]:
         "package": pkg,
         "query": clean_q,
         "component": comp,
+        "settings_action": settings_action,
         "open_url": open_url,
         "launch_intent_url": launch_intent_url,
         "background_launch_blocked": bal_blocked,

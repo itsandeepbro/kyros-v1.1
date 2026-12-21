@@ -287,7 +287,7 @@ class RuntimeConfig:
     db_path: Path = DB_PATH
     host: str = BIND_HOST
     port: int = DEFAULT_PORT
-    default_gemini_model: str = (os.environ.get("GEMINI_MODEL") or "gemini-4-hydrogen").strip()
+    default_gemini_model: str = (os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
     default_openai_base_url: str = (
         os.environ.get("KYROS_OPENAI_BASE_URL") or "http://127.0.0.1:11434/v1"
     ).strip().rstrip("/")

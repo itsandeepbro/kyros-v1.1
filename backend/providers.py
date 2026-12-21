@@ -16,9 +16,91 @@ from .web_search import run_web_search
 
 
 NON_CHAT_MODEL_RE = re.compile(
-    r"(?:-tts(?:$|-)|-image(?:$|-)|nano-banana|embed|embedding|imagen|veo|aqa|bisheng|whisper|moderation)",
+    r"(?:-tts(?:$|-)|-image(?:$|-)|nano-banana|embed|embedding|imagen|veo|aqa|bisheng|whisper|moderation|lyria|transcribe|genie-|robotics|computer-use|gemini-live|deep-research|antigravity)",
     re.IGNORECASE,
 )
+
+GEMINI_FALLBACK_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3-flash-preview",
+    "gemini-4-helium",
+)
+
+HEAVY_CREATION_RE = re.compile(
+    r"(?:\b(?:make|build|create|generate|design|write|refine|improve|code|develop)\b[\w\s]{0,36}\b(?:website|web\s*app|landing\s*page|app|game|puzzle|dashboard|calculator|portfolio|page|html|script|tool)\b|\b(?:website|web\s*app|landing\s*page|html\s*app)\b)",
+    re.IGNORECASE,
+)
+DEEP_REASONING_RE = re.compile(
+    r"\b(?:analyze|compare|explain\s+in\s+detail|architecture|roadmap|debug|refactor|plan\s+my)\b",
+    re.IGNORECASE,
+)
+
+
+def build_compact_lfm_prompt(extra_fact: str = "", voice_mode: bool = False) -> str:
+    """Crisp <=55-word persona prompt tailored for LFM2.5-230M (avoids context bloat & canned apologies)."""
+    base = (
+        "You are KYROS, Mr. Sandeep Kumar's calm, loyal J.A.R.V.I.S.-style AI assistant. "
+        "Answer directly in 1 to 3 concise sentences. "
+        "NEVER start with 'Sorry sir, I have...' apologies or invent fake data, files, or links — "
+        "state facts plainly or note in one short sentence what is missing."
+    )
+    if voice_mode:
+        base += " Plain spoken text only."
+    extra = " ".join(str(extra_fact or "").split())[:140]
+    return f"{base} {extra}".strip() if extra else base
+
+
+def optimize_prompt_and_route(
+    message: str,
+    provider_id: str,
+    model_id: str,
+    gemini_ready: bool,
+    gemini_default_model: str = "gemini-3.5-flash-lite",
+) -> Dict[str, Any]:
+    """Intent-aware small<->cloud switching and lightweight automatic prompt shaping."""
+    clean = str(message or "").strip()
+    is_creation = bool(HEAVY_CREATION_RE.search(clean))
+    is_deep = bool(DEEP_REASONING_RE.search(clean))
+
+    target_provider = str(provider_id or "gemini")
+    target_model = str(model_id or gemini_default_model)
+    switched = False
+    switch_reason = ""
+
+    if target_provider == "local-lfm" and gemini_ready and (is_creation or is_deep or len(clean) > 220):
+        target_provider = "gemini"
+        target_model = gemini_default_model if is_chat_capable_model(gemini_default_model) else "gemini-3.5-flash-lite"
+        switched = True
+        switch_reason = "creative_build" if is_creation else "complex_query"
+
+    optimized_prompt = clean
+    if is_creation and target_provider != "local-lfm":
+        optimized_prompt = (
+            f"{clean}\n\n"
+            "[KYROS Build Directive: Output ONE complete, responsive single-file HTML5/CSS/JS app "
+            "(Midnight Glass dark styling `#07111F`/`#20C8F5`) inside one ```html code block starting with "
+            "`<!-- kyros-app: name.html -->`. If citing any external URL, write the full https:// link.]"
+        )
+
+    return {
+        "provider_id": target_provider,
+        "model_id": target_model,
+        "switched": switched,
+        "switch_reason": switch_reason,
+        "is_creation": is_creation,
+        "optimized_prompt": optimized_prompt,
+    }
+
+
+def _is_gemini_model_retryable_error(error_text: str) -> bool:
+    low = (error_text or "").lower()
+    if not low:
+        return True
+    if any(k in low for k in ("not configured", "api key missing", "authentication failed", "http 401", "http 403", "free_tier_verification_required")):
+        return False
+    return any(k in low for k in ("http 404", "http 429", "http 500", "http 502", "http 503", "http 504", "no longer available", "unavailable", "timed out", "empty response", "quota", "exceeded"))
 
 
 def is_chat_capable_model(model_id: str) -> bool:
@@ -132,7 +214,7 @@ def _friendly_http_error(status: int, detail: str, provider_name: str) -> str:
         if "limit: 0" in msg or "limit:0" in msg:
             return (
                 f"{provider_name} returned HTTP 429 (quota limit: 0 for this model or Google Search grounding on your current tier). "
-                f"Try switching to gemini-3.8-flash / gemini-3.5-flash-lite / gemini-2.5-flash, or turn off Search if grounding is restricted. ({msg})"
+                f"Try switching to gemini-3.5-flash-lite / gemini-3.1-flash-lite / gemini-3-flash-preview, or turn off Search if grounding is restricted. ({msg})"
             )
         return f"{provider_name} rate/quota limit (HTTP 429). {msg or 'Wait briefly and try again.'}"
     if status in (500, 502, 503, 504):
@@ -294,7 +376,7 @@ def stream_gemini_chat(
     system_instruction: str = "",
     research: bool = False,
     base_url: str = "https://generativelanguage.googleapis.com/v1beta",
-    timeout: float = 15.0,
+    timeout: float = 20.0,
 ) -> Iterator[Dict[str, Any]]:
     """Stream Gemini `:streamGenerateContent?alt=sse` with optional Google Search grounding."""
     if not api_key and not _is_loopback_url(base_url):
@@ -307,7 +389,7 @@ def stream_gemini_chat(
         yield {"type": "error", "error": str(exc)}
         return
 
-    clean_model = urllib.parse.quote((model or "gemini-4-hydrogen").strip(), safe=".-_")
+    clean_model = urllib.parse.quote((model or "gemini-3.5-flash-lite").strip(), safe=".-_")
     url = f"{clean_base}/models/{clean_model}:streamGenerateContent?alt=sse"
 
     contents = [
@@ -638,14 +720,48 @@ def stream_provider_chat(
                 ).strip()
 
     if kind == "gemini":
-        stream = stream_gemini_chat(
-            api_key=api_key,
-            model=model,
-            messages=messages,
-            system_instruction=final_sys,
-            research=research and not use_external_search,
-            base_url=base_url or "https://generativelanguage.googleapis.com/v1beta",
-        )
+        primary = (model or "gemini-3.5-flash-lite").strip()
+        candidates = [primary] + [m for m in GEMINI_FALLBACK_MODELS if m != primary][:2]
+        use_native_search = research and not use_external_search
+        g_base = base_url or "https://generativelanguage.googleapis.com/v1beta"
+        for idx, candidate_model in enumerate(candidates):
+            emitted_delta = False
+            retry_next = False
+            stream = stream_gemini_chat(
+                api_key=api_key,
+                model=candidate_model,
+                messages=messages,
+                system_instruction=final_sys,
+                research=use_native_search,
+                base_url=g_base,
+            )
+            for ev in stream:
+                etype = ev.get("type")
+                if etype == "delta":
+                    emitted_delta = True
+                    yield ev
+                elif etype == "error":
+                    has_more = idx < len(candidates) - 1
+                    if not emitted_delta and has_more and _is_gemini_model_retryable_error(str(ev.get("error") or "")):
+                        retry_next = True
+                        break
+                    yield ev
+                    return
+                elif etype == "done":
+                    if use_external_search:
+                        ev = {
+                            **ev,
+                            "sources": attached_sources,
+                            "queries": attached_queries,
+                            "research_status": research_status,
+                        }
+                    yield ev
+                    return
+                else:
+                    yield ev
+            if not retry_next:
+                return
+        return
     elif kind == "anthropic":
         stream = stream_anthropic_chat(
             api_key=api_key,

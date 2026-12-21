@@ -14,10 +14,10 @@ from .providers import (
 )
 
 GEMINI_MODELS = [
-    {"id": "gemini-4-hydrogen", "provider": "gemini", "label": "Gemini 4 Hydrogen", "note": "Flagship free-tier · 1M context"},
-    {"id": "gemini-3.8-flash", "provider": "gemini", "label": "Gemini 3.8 Flash", "note": "Balanced high-capability Flash"},
-    {"id": "gemini-3.5-flash-lite", "provider": "gemini", "label": "Gemini 3.5 Flash-Lite", "note": "High RPM free-tier"},
-    {"id": "gemini-3.1-flash-lite", "provider": "gemini", "label": "Gemini 3.1 Flash-Lite", "note": "Fast Flash-Lite"},
+    {"id": "gemini-3.5-flash-lite", "provider": "gemini", "label": "Gemini 3.5 Flash-Lite", "note": "Fast free-tier · high reliability"},
+    {"id": "gemini-3.1-flash-lite", "provider": "gemini", "label": "Gemini 3.1 Flash-Lite", "note": "High RPM free-tier"},
+    {"id": "gemini-3-flash-preview", "provider": "gemini", "label": "Gemini 3 Flash Preview", "note": "Balanced reasoning & speed"},
+    {"id": "gemini-4-helium", "provider": "gemini", "label": "Gemini 4 Helium", "note": "Free-tier conversational model"},
 ]
 
 

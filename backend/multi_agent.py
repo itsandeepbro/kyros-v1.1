@@ -61,7 +61,7 @@ def _select_ready_provider(db: KyrosDatabase, secrets: SecretStore) -> Optional[
                 "api_key": secrets.get_provider_key(p["id"]),
                 "model": str(settings.get("active_model") or "LFM2.5-230M-Q4_K_M.gguf")
                 if p["id"] == active_pid
-                else ("gemini-3.8-flash" if p["id"] == "gemini" else "LFM2.5-230M-Q4_K_M.gguf"),
+                else ("gemini-3.5-flash-lite" if p["id"] == "gemini" else "LFM2.5-230M-Q4_K_M.gguf"),
             }
     return None
 
