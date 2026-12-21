@@ -1,0 +1,38 @@
+# KYROS × ITACHI — Roadmap
+
+**Baseline date:** 2026-12-21  
+**Status vocabulary:** `Not Started`, `In Development`, `Prototype`, `Implemented`, `Functionally Verified`, `Blocked`, `Requires Authorization`.
+
+## Baseline (verified 2026-12-21)
+
+- `kyros-v1` @ `c02bc24` — 17,188 lines across backend/web/tests; `python3 -m unittest discover -s tests` → **Ran 16 tests in 20.983s, OK**.
+- `kyros-android` @ `ddbcc60` — 5,923 lines Java; CI `.github/workflows/build-apk.yml` builds debug APK on GitHub Actions (local Termux has no Android SDK).
+- Existing capabilities: pairing/CSRF auth, secret vault, multi-provider streaming (Gemini/Anthropic/OpenAI-compat), Needle 3 fast path, Termux/API + Artemis automation, Study Command Center, MCP client, projects/conversations, approvals, audit log, overlay HUD, accessibility service, shake detector, call observer, offline LFM2.5-230M, whisper-server, Piper TTS.
+
+## Delivery phases
+
+| Phase | Milestone | Status | Key deliverables |
+| --- | --- | --- | --- |
+| 0 | Audit & baseline | **Functionally Verified** | Environment snapshot, architecture audit, design direction, baseline tests. |
+| 1 | Architecture & docs (Stop Gate) | **In Development** | `docs/` set, owner approval, git backup branch/tag. |
+| 2 | Core backend: CORTEX + MEMORY + GUARDIAN | Not Started | `cortex.py` task state machine (`cortex_tasks`), `memory_graph.py` with FTS5 + entity/links/commitments/corrections + ChatGPT/Claude export importer, `guardian.py` with `UNTRUSTED_DATA`, policy allowlist, ₹0 quota ledger, scoped approvals; fix SQLite `ResourceWarning`s; API + tests. |
+| 3 | Creator ecosystem & predict (before OAuth) | Not Started | `creator_ops.py` (11-stage pipeline, sponsors, invoices vs confirmed payments), `predict.py` (delay risk, workload, alternative plans), daily plan endpoint, tests. |
+| 4 | Voice + presence | Not in baseline | `live_voice.py` Gemini Live WS adapter (gated on measured free-tier/latency verification), Piper persistent worker to remove 14.45 s cold spawn, pronunciation dictionary, per-stage latency telemetry; Android `ActivityGuardObserver` (call/recording/DND/gaming). |
+| 5 | Vision & execution overlay | Not Started | Accessibility tree `Rect` bounds, `KyrosAnnotationOverlay` click-through cursor/arrows/numbered callouts, one-action-per-screen verify loop, opt-in `MediaProjection`, workflow learner. |
+| 6 | Premium UI/UX + ITACHI mode | Not Started | Midnight Glass & Electric Cyan default, ITACHI Optical Mode, Sharingan → Mangekyo optical core morph, contextual modes, typed visual cards, soundscape, `sfx.js`. |
+| 7 | Discipline + Android hardening | Not Started | `UsageStatsHelper.java`, `PermissionDashboardActivity.java`, `discipline.py`, schedule-aware interventions, MIUI autostart/battery onboarding, Foreground service types, EMERGENCY stop. |
+| 8 | Integrations, cloud worker, PWA | Not Started | Free-tier OAuth2 connectors (Gmail read/draft, Calendar, Drive, Sheets, YouTube, GitHub) with honest status; `cloud_sync.py`; optional free scheduled worker; installable PWA manifest. |
+| 9 | Hardening & acceptance | Not Started | `AT-01..AT-19` verification, security review, performance profiling, docs, `TEST_REPORT.md`. |
+
+## Master brief → Android mapping (no requirement dropped)
+
+| Master brief | Android-native realization |
+| --- | --- |
+| Windows desktop app (Sec 03/11) | Termux Python backend + native Android overlay + WebView UI; CI-built APK. |
+| `GetForegroundWindow()` (Sec 10) | `UsageStatsManager` (`PACKAGE_USAGE_STATS`, owner-enabled) + media playback + `ActivityGuardObserver`. |
+| Windows computer use (Sec 11) | Intents → `KyrosAccessibilityService` tree + `Rect` bounds + gesture dispatch → opt-in `MediaProjection` + OCR/Vision; `KyrosAnnotationOverlay` visual cursor/callouts; `FLAG_SECURE` respected. |
+| Windows transparent composition (Sec 16) | `WindowManager` `TYPE_APPLICATION_OVERLAY` + translucent overlay layers (`mini`, `card`, `big`, `cursor`, `annotation`). |
+| Desktop NLE/Remotion (Sec 12) | Termux `ffmpeg` nondestructive prep + Android SAF workspace + versioned semantic workflow macros. |
+| Windows shutdown (Sec 28) | Safe Termux milestone + WAL checkpoint + `stop_kyros.sh` + `termux-wake-unlock`; hardware power-off not attempted. |
+
+All new work is inside `kyros-v1` and `kyros-android` (plus `~/start_kyros.sh`, `~/stop_kyros.sh`, `~/kyros_live_wake.py` only when directly required).
