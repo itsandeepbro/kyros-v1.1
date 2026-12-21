@@ -45,7 +45,10 @@ from .config import (
     validate_endpoint_url,
 )
 from .creations import creations_root, extract_and_save_creation, get_latest_creation_context
+from .creator_ops import CreatorOps, PIPELINE_STAGES, init_creator_schema
 from .database import KyrosDatabase
+from .memory_graph import MemoryGraph
+from .predict import PlanPredictor
 from .mcp_client import mcp_sync_tools, validate_stdio_command
 from .providers import (
     build_compact_lfm_prompt,
@@ -285,6 +288,8 @@ class KyrosHandler(BaseHTTPRequestHandler):
 
     cfg: RuntimeConfig
     db: KyrosDatabase
+    creator_ops: CreatorOps
+    predictor: PlanPredictor
     secret_store: SecretStore
     sessions: SessionManager
     started_at: float
@@ -1806,6 +1811,186 @@ class KyrosHandler(BaseHTTPRequestHandler):
             self._json({"ok": True, "logs": db.list_audit_logs()})
             return
 
+        # ---- Creator pipeline / sponsors / concepts / media (Phase 3) ----
+        if path == "/api/creator/pipeline":
+            if method == "GET":
+                stage = str((query.get("stage") or [""])[0])
+                niche = str((query.get("niche") or [""])[0])
+                try:
+                    limit = int((query.get("limit") or ["100"])[0] or 100)
+                except ValueError:
+                    limit = 100
+                try:
+                    pipelines = self.creator_ops.list_pipelines(stage=stage, niche=niche, limit=limit)
+                except ValueError as exc:
+                    self._error(400, str(exc))
+                    return
+                self._json({"ok": True, "pipelines": pipelines, "stages": list(PIPELINE_STAGES)})
+                return
+            if method == "POST":
+                try:
+                    pipe = self.creator_ops.create_pipeline(body)
+                except ValueError as exc:
+                    self._error(400, str(exc))
+                    return
+                self._json({"ok": True, "pipeline": pipe}, status=201)
+                return
+
+        m_pipe = re.fullmatch(r"/api/creator/pipeline/([^/]+)", path)
+        if m_pipe:
+            pid = urllib.parse.unquote(m_pipe.group(1))
+            if method == "GET":
+                pipe = self.creator_ops.get_pipeline(pid)
+                if not pipe:
+                    self._error(404, "Pipeline not found.")
+                    return
+                self._json({"ok": True, "pipeline": pipe})
+                return
+            if method == "PATCH":
+                try:
+                    if body.get("stage"):
+                        pipe = self.creator_ops.advance_stage(
+                            pid,
+                            str(body.get("stage") or ""),
+                            notes=str(body.get("notes") or ""),
+                            evidence=body.get("evidence"),
+                            next_action=str(body.get("next_action") or ""),
+                        )
+                    else:
+                        pipe = self.creator_ops.update_pipeline(pid, body)
+                except ValueError as exc:
+                    self._error(400, str(exc))
+                    return
+                if not pipe:
+                    self._error(404, "Pipeline not found.")
+                    return
+                self._json({"ok": True, "pipeline": pipe})
+                return
+
+        if path == "/api/creator/sponsors":
+            if method == "GET":
+                ps = str((query.get("payment_status") or [""])[0])
+                try:
+                    deals = self.creator_ops.list_sponsors(payment_status=ps, limit=200)
+                except ValueError as exc:
+                    self._error(400, str(exc))
+                    return
+                self._json({"ok": True, "deals": deals, "summary": self.creator_ops.sponsor_summary()})
+                return
+            if method == "POST":
+                try:
+                    deal = self.creator_ops.add_sponsor_deliverable(body)
+                except ValueError as exc:
+                    self._error(400, str(exc))
+                    return
+                self._json({"ok": True, "deal": deal}, status=201)
+                return
+
+        m_sp = re.fullmatch(r"/api/creator/sponsors/([^/]+)/payment", path)
+        if m_sp and method in ("POST", "PATCH"):
+            try:
+                deal = self.creator_ops.update_payment(
+                    urllib.parse.unquote(m_sp.group(1)),
+                    str(body.get("payment_status") or ""),
+                    evidence=str(body.get("evidence") or body.get("payment_evidence") or ""),
+                    paid_at=str(body.get("paid_at") or ""),
+                )
+            except ValueError as exc:
+                self._error(400, str(exc))
+                return
+            if not deal:
+                self._error(404, "Sponsor deliverable not found.")
+                return
+            self._json({"ok": True, "deal": deal, "summary": self.creator_ops.sponsor_summary()})
+            return
+
+        m_sp = re.fullmatch(r"/api/creator/sponsors/([^/]+)/metrics", path)
+        if m_sp and method in ("POST", "PATCH"):
+            try:
+                deal = self.creator_ops.record_metrics(urllib.parse.unquote(m_sp.group(1)), body)
+            except ValueError as exc:
+                self._error(400, str(exc))
+                return
+            if not deal:
+                self._error(404, "Sponsor deliverable not found.")
+                return
+            self._json({"ok": True, "deal": deal})
+            return
+
+        m_sp = re.fullmatch(r"/api/creator/sponsors/([^/]+)", path)
+        if m_sp and method == "GET":
+            deal = self.creator_ops.get_sponsor(urllib.parse.unquote(m_sp.group(1)))
+            if not deal:
+                self._error(404, "Sponsor deliverable not found.")
+                return
+            self._json({"ok": True, "deal": deal})
+            return
+
+        if path == "/api/creator/concepts/analyze" and method == "POST":
+            try:
+                res = self.creator_ops.analyze_concept(body)
+            except ValueError as exc:
+                self._error(400, str(exc))
+                return
+            self._json(res)
+            return
+
+        if path == "/api/creator/media/prep" and method == "POST":
+            try:
+                res = self.creator_ops.media_prep(body)
+            except ValueError as exc:
+                self._error(400, str(exc))
+                return
+            self._json(res, status=200 if res.get("ok") else 500)
+            return
+
+        if path == "/api/creator/media/jobs" and method == "GET":
+            try:
+                limit = int((query.get("limit") or ["50"])[0] or 50)
+            except ValueError:
+                limit = 50
+            self._json({"ok": True, "jobs": self.creator_ops.list_media_jobs(limit=limit)})
+            return
+
+        if path == "/api/creator/plan":
+            if method == "GET":
+                try:
+                    limit = int((query.get("limit") or ["20"])[0] or 20)
+                except ValueError:
+                    limit = 20
+                self._json({"ok": True, "plans": self.predictor.list_plans(limit=limit)})
+                return
+            if method == "POST":
+                try:
+                    plan = self.predictor.generate_daily_plan(body)
+                except ValueError as exc:
+                    self._error(400, str(exc))
+                    return
+                self._json(plan, status=201)
+                return
+
+        if path == "/api/predict/risk":
+            if method == "GET":
+                cfg = self.predictor.central_config()
+                self._json({
+                    "ok": True,
+                    "config": {
+                        "work_start": cfg.get("WORK_START", "15:00"),
+                        "personal_window": cfg.get("PERSONAL_TIME", "13:00-15:00"),
+                        "upload_cadence_days": cfg.get("UPLOAD_CADENCE_DAYS", 3),
+                    },
+                    "learned_durations": self.predictor.learned_stats(),
+                })
+                return
+            if method == "POST":
+                try:
+                    res = self.predictor.estimate_risk(body)
+                except ValueError as exc:
+                    self._error(400, str(exc))
+                    return
+                self._json(res)
+                return
+
         self._error(404, f"Unknown endpoint: {path}")
 
     def _execute_approved_record(self, rec: Dict[str, Any]) -> Dict[str, Any]:
@@ -2372,6 +2557,10 @@ def build_server(
     config = cfg or RuntimeConfig()
     db = KyrosDatabase(config.db_path)
     ensure_default_study_seed(db)
+    init_creator_schema(db)
+    memory_graph = MemoryGraph(db)
+    creator_ops = CreatorOps(db, memory_graph, workspace_root=config.data_dir / "creator_workspace")
+    predictor = PlanPredictor(db)
     secret_store = SecretStore(config.data_dir / "secrets.json")
     bridge_token = load_or_create_bridge_token(config.data_dir / ".bridge_token")
     code = pairing_code or generate_pairing_code()
@@ -2383,6 +2572,8 @@ def build_server(
 
     BoundHandler.cfg = config
     BoundHandler.db = db
+    BoundHandler.creator_ops = creator_ops
+    BoundHandler.predictor = predictor
     BoundHandler.secret_store = secret_store
     BoundHandler.sessions = sessions
     BoundHandler.started_at = time.time()
@@ -2397,6 +2588,9 @@ def build_server(
     return server, {
         "config": config,
         "db": db,
+        "creator_ops": creator_ops,
+        "predictor": predictor,
+        "memory_graph": memory_graph,
         "secret_store": secret_store,
         "pairing_code": code,
         "bridge_token": bridge_token,
