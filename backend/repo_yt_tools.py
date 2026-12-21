@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from contextlib import closing, contextmanager
 import subprocess
 import urllib.error
 import urllib.parse
@@ -23,6 +24,21 @@ BLOCKED_FILE_RE = re.compile(
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@contextmanager
+def _closing_connection(db_path: Path):
+    """Open a SQLite connection and always close it (avoids ResourceWarning leaks)."""
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.row_factory = sqlite3.Row
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def _run_git(args: List[str], repo_root: Path, timeout: float = 15.0) -> Dict[str, Any]:
@@ -202,8 +218,7 @@ def yt_upsert_channel(
     clean = str(name or "").strip()
     if not clean:
         return {"ok": False, "error": "Channel name is required."}
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
+    with _closing_connection(db_path) as conn:
         _ensure_yt_tables(conn)
         conn.execute(
             """
@@ -237,8 +252,7 @@ def yt_log_video(
     if not ttl:
         return {"ok": False, "error": "Video title is required."}
     yt_upsert_channel(db_path, ch)
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
+    with _closing_connection(db_path) as conn:
         _ensure_yt_tables(conn)
         cur = conn.execute(
             """
@@ -262,8 +276,7 @@ def yt_log_video(
 
 
 def yt_list_stats(db_path: Path, youtube_api_key: str = "") -> Dict[str, Any]:
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
+    with _closing_connection(db_path) as conn:
         _ensure_yt_tables(conn)
         channels = [dict(r) for r in conn.execute("SELECT * FROM yt_channels ORDER BY updated_at DESC").fetchall()]
         videos = [dict(r) for r in conn.execute("SELECT * FROM yt_videos ORDER BY id DESC LIMIT 20").fetchall()]
@@ -288,7 +301,7 @@ def yt_list_stats(db_path: Path, youtube_api_key: str = "") -> Dict[str, Any]:
 
 def yt_clear_data(db_path: Path) -> Dict[str, Any]:
     """Clear logged YouTube channels and video entries from SQLite."""
-    with sqlite3.connect(str(db_path)) as conn:
+    with _closing_connection(db_path) as conn:
         _ensure_yt_tables(conn)
         ch_del = conn.execute("DELETE FROM yt_channels").rowcount
         v_del = conn.execute("DELETE FROM yt_videos").rowcount
@@ -423,8 +436,7 @@ def yt_fetch_public_channel(
 
 def yt_diagnose_stall(db_path: Path, channel_name: str = "") -> Dict[str, Any]:
     """Diagnose why YouTube views stopped ('kyu views ruka') using logged CTR, retention, and impressions."""
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
+    with _closing_connection(db_path) as conn:
         _ensure_yt_tables(conn)
         if channel_name.strip():
             rows = conn.execute(

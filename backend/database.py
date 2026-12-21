@@ -218,6 +218,146 @@ CREATE TABLE IF NOT EXISTS contacts (
 CREATE INDEX IF NOT EXISTS idx_contacts_name ON contacts(name);
 """
 
+
+V2_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS cortex_tasks (
+    id TEXT PRIMARY KEY,
+    correlation_id TEXT NOT NULL DEFAULT '',
+    objective TEXT NOT NULL,
+    trigger TEXT NOT NULL DEFAULT 'user_request',
+    owner TEXT NOT NULL DEFAULT 'owner',
+    priority TEXT NOT NULL DEFAULT 'normal',
+    path TEXT NOT NULL DEFAULT 'fast',
+    state TEXT NOT NULL DEFAULT 'QUEUED' CHECK(state IN ('QUEUED','PLANNED','WAITING_FOR_APPROVAL','RUNNING','VERIFYING','SUCCEEDED','BLOCKED','FAILED','CANCELLED')),
+    inputs_json TEXT NOT NULL DEFAULT '{}',
+    preconditions_json TEXT NOT NULL DEFAULT '[]',
+    allowed_tools_json TEXT NOT NULL DEFAULT '[]',
+    data_scope TEXT NOT NULL DEFAULT 'local',
+    requires_approval INTEGER NOT NULL DEFAULT 0,
+    idempotency_key TEXT NOT NULL DEFAULT '',
+    timeout_sec INTEGER NOT NULL DEFAULT 60,
+    retry_limit INTEGER NOT NULL DEFAULT 1,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    cost_estimate_inr REAL NOT NULL DEFAULT 0,
+    verification_method TEXT NOT NULL DEFAULT '',
+    evidence_json TEXT NOT NULL DEFAULT '[]',
+    cancellation_state TEXT NOT NULL DEFAULT 'none',
+    result_json TEXT NOT NULL DEFAULT '{}',
+    errors_json TEXT NOT NULL DEFAULT '[]',
+    recovery TEXT NOT NULL DEFAULT '',
+    next_steps TEXT NOT NULL DEFAULT '',
+    conversation_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_cortex_state ON cortex_tasks(state, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_cortex_idem ON cortex_tasks(idempotency_key);
+CREATE INDEX IF NOT EXISTS idx_cortex_corr ON cortex_tasks(correlation_id);
+
+CREATE TABLE IF NOT EXISTS cortex_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL DEFAULT '',
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cortex_events_task ON cortex_events(task_id, id);
+
+CREATE TABLE IF NOT EXISTS memory_entities (
+    id TEXT PRIMARY KEY,
+    entity_type TEXT NOT NULL,
+    name TEXT NOT NULL,
+    attributes_json TEXT NOT NULL DEFAULT '{}',
+    source TEXT NOT NULL DEFAULT 'owner',
+    timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+    confidence REAL NOT NULL DEFAULT 1.0,
+    confirmation_status TEXT NOT NULL DEFAULT 'confirmed' CHECK(confirmation_status IN ('confirmed','extracted_suggestion','estimate')),
+    supersedes_id TEXT NOT NULL DEFAULT '',
+    deleted INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mem_entity_type ON memory_entities(entity_type, deleted, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mem_entity_name ON memory_entities(name);
+
+CREATE TABLE IF NOT EXISTS memory_links (
+    id TEXT PRIMARY KEY,
+    from_id TEXT NOT NULL REFERENCES memory_entities(id) ON DELETE CASCADE,
+    to_id TEXT NOT NULL REFERENCES memory_entities(id) ON DELETE CASCADE,
+    relation TEXT NOT NULL,
+    attributes_json TEXT NOT NULL DEFAULT '{}',
+    source TEXT NOT NULL DEFAULT 'owner',
+    confidence REAL NOT NULL DEFAULT 1.0,
+    confirmation_status TEXT NOT NULL DEFAULT 'confirmed',
+    deleted INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mem_links_from ON memory_links(from_id, relation);
+CREATE INDEX IF NOT EXISTS idx_mem_links_to ON memory_links(to_id, relation);
+
+CREATE TABLE IF NOT EXISTS memory_commitments (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'commitment' CHECK(kind IN ('commitment','invoice','payment','deadline','deliverable','decision')),
+    status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','pending','done','cancelled','overdue')),
+    amount_inr REAL NOT NULL DEFAULT 0,
+    payment_status TEXT NOT NULL DEFAULT 'none' CHECK(payment_status IN ('none','invoiced','promised','expected','paid')),
+    due_date TEXT NOT NULL DEFAULT '',
+    entity_id TEXT NOT NULL DEFAULT '',
+    evidence_note TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'owner',
+    confirmation_status TEXT NOT NULL DEFAULT 'confirmed' CHECK(confirmation_status IN ('confirmed','extracted_suggestion','estimate')),
+    supersedes_id TEXT NOT NULL DEFAULT '',
+    deleted INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mem_commit_due ON memory_commitments(due_date, status, deleted);
+
+CREATE TABLE IF NOT EXISTS memory_corrections (
+    id TEXT PRIMARY KEY,
+    target_table TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    old_json TEXT NOT NULL DEFAULT '{}',
+    new_json TEXT NOT NULL DEFAULT '{}',
+    reason TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'owner',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mem_corr_target ON memory_corrections(target_table, target_id, created_at);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+    record_kind UNINDEXED,
+    record_id UNINDEXED,
+    content,
+    tokenize = 'unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS provider_usage (
+    id TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL DEFAULT '',
+    day TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    prompt_chars INTEGER NOT NULL DEFAULT 0,
+    response_chars INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_inr REAL NOT NULL DEFAULT 0,
+    ok INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_provider_usage_day ON provider_usage(day, provider_id);
+
+CREATE TABLE IF NOT EXISTS guardian_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'ok',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_guardian_events_time ON guardian_events(created_at);
+"""
+
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "active_model": "gemini-3.5-flash-lite",
     "active_provider": "gemini",
@@ -376,6 +516,7 @@ class KyrosDatabase:
     def _init_schema(self) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            self._init_v2_schema(conn)
             ts = now_iso()
             for key, val in DEFAULT_SETTINGS.items():
                 conn.execute(
@@ -435,6 +576,10 @@ class KyrosDatabase:
                   )
                 """
             )
+
+    def _init_v2_schema(self, conn: sqlite3.Connection) -> None:
+        """Apply the v2 schema (cortex, memory graph, guardian, usage ledger) idempotently."""
+        conn.executescript(V2_SCHEMA_SQL)
 
     # ------------------------------------------------------------------ settings
     def get_all_settings(self) -> Dict[str, Any]:
@@ -1012,6 +1157,19 @@ class KyrosDatabase:
             "status": "pending",
             "expires_at": exp_dt.isoformat(timespec="seconds"),
         }
+
+    def get_approval(self, approval_id: str) -> Optional[Dict[str, Any]]:
+        """Return a single approval record (any status) without consuming it."""
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM pending_approvals WHERE id = ?", (approval_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        try:
+            d["payload"] = json.loads(d.pop("payload_json") or "{}")
+        except ValueError:
+            d["payload"] = {}
+        return d
 
     def get_latest_pending_approval(self) -> Optional[Dict[str, Any]]:
         now = now_iso()

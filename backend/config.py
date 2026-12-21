@@ -292,3 +292,107 @@ class RuntimeConfig:
         os.environ.get("KYROS_OPENAI_BASE_URL") or "http://127.0.0.1:11434/v1"
     ).strip().rstrip("/")
     default_openai_model: str = (os.environ.get("KYROS_OPENAI_MODEL") or "chat-gpt 6").strip()
+
+
+# ---------------------------------------------------------------------------
+# Central validated configuration (KYROS x ITACHI v2)
+# ---------------------------------------------------------------------------
+CENTRAL_CONFIG_DEFAULTS: Dict[str, Any] = {
+    "OWNER_TIMEZONE": "Asia/Kolkata",
+    "PERSONAL_TIME": "13:00-15:00",
+    "WORK_PREPARATION_TIME": "14:50",
+    "WORK_START": "15:00",
+    "FOCUS_REVIEW_TIME": "15:10",
+    "UPLOAD_CADENCE_DAYS": 3,
+    "ADDITIONAL_SPENDING_LIMIT_INR": 0,
+    "AUTONOMY_MODE": "Observer",
+    "DISCIPLINE_MODE": "Disabled",
+    "RESOURCE_PROFILE": "Balanced",
+    "EXECUTION_PROFILE": "Interactive",
+    "SHUTDOWN_AFTER_OVERNIGHT": False,
+    "UI_MODE": "kyros",
+}
+
+CENTRAL_CONFIG_CHOICES: Dict[str, List[str]] = {
+    "AUTONOMY_MODE": ["Observer", "Balanced", "Autonomous"],
+    "DISCIPLINE_MODE": ["Disabled", "Gentle", "Contextual", "Authorized Enforcement"],
+    "RESOURCE_PROFILE": ["Eco", "Balanced", "Performance", "Gaming", "Recording", "Heavy AI"],
+    "EXECUTION_PROFILE": ["Interactive", "Overnight"],
+    "UI_MODE": ["kyros", "itachi"],
+}
+
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def validate_central_config(candidate: Dict[str, Any], base: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Merge ``candidate`` over ``base`` (defaults) and validate every central config key.
+
+    Raises ValueError for invalid values; returns the complete validated mapping.
+    """
+    merged: Dict[str, Any] = dict(CENTRAL_CONFIG_DEFAULTS)
+    for src in (base or {}, candidate or {}):
+        for k, v in src.items():
+            if k in merged:
+                merged[k] = v
+
+    tz = str(merged.get("OWNER_TIMEZONE") or "").strip()
+    if not tz or "/" not in tz and tz.upper() != "UTC":
+        raise ValueError("OWNER_TIMEZONE must be an IANA timezone like Asia/Kolkata.")
+    merged["OWNER_TIMEZONE"] = tz
+
+    for key in ("PERSONAL_TIME",):
+        val = str(merged.get(key) or "").strip()
+        parts = val.split("-")
+        if len(parts) != 2 or not all(_HHMM_RE.match(p.strip()) for p in parts):
+            raise ValueError(f"{key} must be a HH:MM-HH:MM range.")
+        merged[key] = "-".join(p.strip() for p in parts)
+
+    for key in ("WORK_PREPARATION_TIME", "WORK_START", "FOCUS_REVIEW_TIME"):
+        val = str(merged.get(key) or "").strip()
+        if not _HHMM_RE.match(val):
+            raise ValueError(f"{key} must be HH:MM (24h).")
+        merged[key] = val
+
+    try:
+        cadence = int(merged.get("UPLOAD_CADENCE_DAYS"))
+    except (TypeError, ValueError):
+        raise ValueError("UPLOAD_CADENCE_DAYS must be an integer between 1 and 30.")
+    if not (1 <= cadence <= 30):
+        raise ValueError("UPLOAD_CADENCE_DAYS must be between 1 and 30.")
+    merged["UPLOAD_CADENCE_DAYS"] = cadence
+
+    limit = merged.get("ADDITIONAL_SPENDING_LIMIT_INR", 0)
+    try:
+        limit_f = float(limit)
+    except (TypeError, ValueError):
+        raise ValueError("ADDITIONAL_SPENDING_LIMIT_INR must be a number.")
+    if limit_f < 0:
+        raise ValueError("ADDITIONAL_SPENDING_LIMIT_INR cannot be negative.")
+    merged["ADDITIONAL_SPENDING_LIMIT_INR"] = int(limit_f) if limit_f == int(limit_f) else limit_f
+
+    for key, choices in CENTRAL_CONFIG_CHOICES.items():
+        val = str(merged.get(key) or "").strip()
+        match = next((c for c in choices if c.lower() == val.lower()), None)
+        if not match:
+            raise ValueError(f"{key} must be one of: {', '.join(choices)}.")
+        merged[key] = match
+
+    merged["SHUTDOWN_AFTER_OVERNIGHT"] = bool(merged.get("SHUTDOWN_AFTER_OVERNIGHT"))
+    return merged
+
+
+def get_central_config(db: Any) -> Dict[str, Any]:
+    """Read the central config from DB settings, validated against defaults."""
+    settings = db.get_all_settings() if db is not None else {}
+    try:
+        return validate_central_config(settings)
+    except ValueError:
+        # never let one bad stored value break the runtime: fall back per-key
+        out = dict(CENTRAL_CONFIG_DEFAULTS)
+        for k in CENTRAL_CONFIG_DEFAULTS:
+            if k in settings:
+                try:
+                    out.update(validate_central_config({k: settings[k]}, out))
+                except ValueError:
+                    pass
+        return out
