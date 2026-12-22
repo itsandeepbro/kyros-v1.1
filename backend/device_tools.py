@@ -513,6 +513,82 @@ def open_android_app(app_name: str, query: str = "") -> Dict[str, Any]:
     }
 
 
+def _parse_timer_duration(duration_text: str, seconds: int = 0) -> int:
+    try:
+        sec = int(seconds or 0)
+    except (TypeError, ValueError):
+        sec = 0
+    if sec > 0:
+        return min(sec, 86400)
+    raw = str(duration_text or "").strip().lower()
+    if not raw:
+        return 0
+    total = 0.0
+    for num, unit in re.findall(
+        r"(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b",
+        raw,
+    ):
+        val = float(num)
+        u = unit[0]
+        if u == "h":
+            total += val * 3600.0
+        elif u == "m":
+            total += val * 60.0
+        else:
+            total += val
+    if total <= 0:
+        m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", raw)
+        if m:
+            if m.group(3) is not None:
+                total = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+            else:
+                total = int(m.group(1)) * 60 + int(m.group(2))
+    return max(0, min(86400, int(round(total))))
+
+
+@needle_tool(triggers=[r"\btimer\b"])
+def set_device_timer(duration_text: str = "", seconds: int = 0, label: str = "") -> Dict[str, Any]:
+    """Set an Android alarm timer via android.intent.action.SET_TIMER."""
+    sec = _parse_timer_duration(duration_text, seconds)
+    lab = str(label or "").strip()[:80]
+    if sec <= 0:
+        return {"ok": False, "error": "A positive timer duration is required (e.g. '10 min').", "seconds": 0}
+    am_bin = "termux-am" if _resolve_bin("termux-am") else "am"
+    argv = [
+        am_bin,
+        "start",
+        "--user",
+        "0",
+        "-a",
+        "android.intent.action.SET_TIMER",
+        "--ei",
+        "android.intent.extra.alarm.LENGTH",
+        str(sec),
+        "--ez",
+        "android.intent.extra.alarm.SKIP_UI",
+        "true",
+    ]
+    if lab:
+        argv.extend(["--es", "android.intent.extra.alarm.MESSAGE", lab])
+    res = _run_cmd(argv, timeout=8.0)
+    launch_intent_url = (
+        "intent:#Intent;action=android.intent.action.SET_TIMER;"
+        f"i.android.intent.extra.alarm.LENGTH={sec};"
+        "b.android.intent.extra.alarm.SKIP_UI=true;"
+        + (f"S.android.intent.extra.alarm.MESSAGE={urllib.parse.quote(lab)};" if lab else "")
+        + "end"
+    )
+    return {
+        **res,
+        "ok": bool(res.get("ok")) or bool(launch_intent_url),
+        "seconds": sec,
+        "duration_text": str(duration_text or "").strip(),
+        "label": lab,
+        "action": "android.intent.action.SET_TIMER",
+        "launch_intent_url": launch_intent_url,
+    }
+
+
 @needle_tool(triggers=[r"^\s*(?:antigem\s+command|git\s+(?:status|log|branch|diff)|workspace\s+ls)\b"])
 def run_antigem_command(command: str) -> Dict[str, Any]:
     """Execute a safe allowlisted Termux/AntiGem workspace command via termux_bridge."""
@@ -587,6 +663,7 @@ ALL_DEVICE_TOOLS = [
     get_set_clipboard,
     send_notification,
     open_android_app,
+    set_device_timer,
     run_antigem_command,
     forward_to_accessibility_service,
 ]

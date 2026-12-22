@@ -328,9 +328,14 @@ def _find_whisper_model() -> Optional[Path]:
     return None
 
 
-_WHISPER_PROMPT = "Kyros, Jarvis, sir. Commands: open app, battery status, what time is it, set timer."
+_WHISPER_PROMPT = "Kyros."
 
 _WHISPER_HALLUCINATIONS = {
+    "thanos",
+    "take it",
+    "take it, take it",
+    "please welcome",
+    "please welcome.",
     "you",
     "thank you",
     "thank you.",
@@ -472,7 +477,7 @@ def transcribe_wav_whisper(wav_path: Path, timeout: float = 12.0) -> Dict[str, A
             [
                 cli, "-m", str(model), "-f", str(wav_path),
                 "-nt", "-np", "-t", "4", "-l", "en",
-                "-nf", "-sns", "-bs", "1", "-bo", "1",
+                "-nf", "-sns", "-bs", "2", "-bo", "2",
                 "--prompt", _WHISPER_PROMPT,
             ],
             timeout=max(12.0, timeout),
@@ -493,10 +498,64 @@ def _find_vosk_model_dir() -> Optional[Path]:
         return Path(env_dir)
     models_root = Path.home() / "models"
     if models_root.is_dir():
+        preferred = models_root / "vosk-model-small-en-in-0.4"
+        if preferred.is_dir():
+            return preferred
         for child in sorted(models_root.iterdir()):
             if child.is_dir() and "vosk" in child.name.lower():
                 return child
     return None
+
+
+def _transcribe_vosk_bounded(wav_path: Path, model_dir: Path, timeout: float = 5.0) -> Dict[str, Any]:
+    """Optional bounded Indian-English Vosk fallback with a fast WAV sanity check."""
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            channels = wf.getnchannels()
+            width = wf.getsampwidth()
+            rate = wf.getframerate()
+            frames = wf.getnframes()
+            if channels != 1 or width != 2 or rate <= 0 or frames <= 0 or (frames / float(rate)) > 30.0:
+                return {"ok": False, "text": "", "error": "WAV not suitable for bounded Vosk fallback."}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "text": "", "error": f"Invalid WAV for Vosk: {exc}"}
+    try:
+        import importlib.util
+
+        if importlib.util.find_spec("vosk") is None:
+            return {"ok": False, "text": "", "error": "vosk module not installed."}
+    except Exception:
+        return {"ok": False, "text": "", "error": "vosk module not available."}
+
+    box: Dict[str, Any] = {}
+
+    def _work() -> None:
+        try:
+            import vosk  # type: ignore
+
+            with wave.open(str(wav_path), "rb") as wf:
+                model = vosk.Model(str(model_dir))
+                rec = vosk.KaldiRecognizer(model, wf.getframerate())
+                while True:
+                    data = wf.readframes(4000)
+                    if not data:
+                        break
+                    rec.AcceptWaveform(data)
+                final_obj = json.loads(rec.FinalResult() or "{}")
+                txt = str(final_obj.get("text") or "").strip()
+                if txt:
+                    box["res"] = {"ok": True, "text": txt, "source": "vosk-en-in", "engine": "vosk"}
+                else:
+                    box["res"] = {"ok": False, "text": "", "error": "Vosk heard no recognizable speech."}
+        except Exception as exc:  # noqa: BLE001
+            box["res"] = {"ok": False, "text": "", "error": f"Vosk failed: {exc}"}
+
+    worker = threading.Thread(target=_work, daemon=True)
+    worker.start()
+    worker.join(max(0.5, float(timeout)))
+    if worker.is_alive() or "res" not in box:
+        return {"ok": False, "text": "", "error": "Vosk transcription timed out."}
+    return box["res"]
 
 
 def transcribe_audio_blob(audio_bytes: bytes, mime_type: str = "audio/wav") -> Dict[str, Any]:
@@ -533,33 +592,16 @@ def transcribe_audio_blob(audio_bytes: bytes, mime_type: str = "audio/wav") -> D
                 }
 
         w_res = transcribe_wav_whisper(wav_path)
-        if w_res.get("ok") or "heard no speech" in str(w_res.get("error") or "").lower():
+        if w_res.get("ok"):
             return w_res
 
+        # Optional Indian-English Vosk fallback on empty/garbled whisper output.
         vmodel_dir = _find_vosk_model_dir()
-        if not vmodel_dir:
-            return w_res
-
-        try:
-            import wave
-            import vosk  # type: ignore
-            with wave.open(str(wav_path), "rb") as wf:
-                model = vosk.Model(str(vmodel_dir))
-                rec = vosk.KaldiRecognizer(model, wf.getframerate())
-                while True:
-                    data = wf.readframes(4000)
-                    if not data:
-                        break
-                    rec.AcceptWaveform(data)
-                final_obj = json.loads(rec.FinalResult() or "{}")
-                txt = str(final_obj.get("text") or "").strip()
-                if txt:
-                    return {"ok": True, "text": txt, "source": "vosk"}
-                return {"ok": False, "text": "", "error": "Heard no recognizable speech."}
-        except ImportError:
-            return w_res
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "text": "", "error": f"Local STT failed: {exc}"}
+        if vmodel_dir:
+            v_res = _transcribe_vosk_bounded(wav_path, vmodel_dir)
+            if v_res.get("ok"):
+                return v_res
+        return w_res
 
 
 def _find_piper_setup() -> Tuple[Optional[str], Optional[Path], Optional[Path]]:

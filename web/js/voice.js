@@ -22,6 +22,7 @@ let audioUnlocked = false;
 let lastSpokenText = "";
 let lastSpokenEndedAt = 0;
 let lastBargeInAt = 0;
+let geminiLiveEnabled = false;
 export const BARGE_IN_STOP_BUDGET_MS = 180;
 
 function ensureAudioUnlocked() {
@@ -42,9 +43,13 @@ if (typeof window !== "undefined") {
 }
 
 export function configureVoice({ settings, onSendQuery }) {
-  if (settings) voiceSettings = settings;
+  if (settings) {
+    voiceSettings = settings;
+    if ((voiceSettings.voice_engine_mode || "auto") === "gemini_live") geminiLiveEnabled = true;
+  }
   if (onSendQuery) sendHandler = onSendQuery;
   refreshVoiceIndicators();
+  syncGeminiLiveButton();
 }
 
 export function sanitizeSpeechText(raw) {
@@ -156,12 +161,35 @@ function playAudioBase64(b64, mimeType = "audio/wav") {
 function encodeWav16k(floatChunks, inputRate) {
   let totalLen = 0;
   for (const c of floatChunks) totalLen += c.length;
-  const merged = new Float32Array(totalLen);
+  const merged = new Float32Array(Math.max(1, totalLen));
   let off = 0;
   for (const c of floatChunks) {
     merged.set(c, off);
     off += c.length;
   }
+
+  // Gentle DC-offset removal first so silence/noise floors stay centered.
+  let sum = 0;
+  for (let i = 0; i < merged.length; i++) sum += merged[i];
+  const mean = merged.length ? sum / merged.length : 0;
+
+  // Peak / RMS normalization: lift quiet speech, keep headroom, never distort.
+  let peak = 0;
+  let sq = 0;
+  for (let i = 0; i < merged.length; i++) {
+    const v = merged[i] - mean;
+    if (Math.abs(v) > peak) peak = Math.abs(v);
+    sq += v * v;
+  }
+  const rms = merged.length ? Math.sqrt(sq / merged.length) : 0;
+  let gain = 1;
+  if (peak > 0.0001) {
+    const peakLimit = 0.85 / peak;
+    const rmsTarget = rms > 0.0001 ? 0.12 / rms : 1;
+    gain = Math.max(0.25, Math.min(peakLimit, Math.max(1, rmsTarget)));
+    if (gain > peakLimit) gain = peakLimit;
+  }
+
   const targetRate = 16000;
   const ratio = inputRate > targetRate ? inputRate / targetRate : 1;
   const outLen = Math.max(1, Math.floor(merged.length / ratio));
@@ -184,8 +212,22 @@ function encodeWav16k(floatChunks, inputRate) {
   v.setUint32(40, pcmBytes, true);
   let pos = 44;
   for (let i = 0; i < outLen; i++) {
-    const idx = Math.min(merged.length - 1, Math.floor(i * ratio));
-    const s = Math.max(-1, Math.min(1, merged[idx]));
+    let sample;
+    if (ratio > 1) {
+      // Anti-aliased block-average downsampling (prevents high-frequency aliasing).
+      const start = Math.floor(i * ratio);
+      const end = Math.max(start + 1, Math.min(merged.length, Math.floor((i + 1) * ratio)));
+      let acc = 0;
+      let n = 0;
+      for (let j = start; j < end; j++) {
+        acc += merged[j] - mean;
+        n += 1;
+      }
+      sample = n ? (acc / n) * gain : 0;
+    } else {
+      sample = ((merged[Math.min(merged.length - 1, i)] || 0) - mean) * gain;
+    }
+    const s = Math.max(-1, Math.min(1, sample));
     v.setInt16(pos, s < 0 ? s * 0x8000 : s * 0x7fff, true);
     pos += 2;
   }
@@ -327,17 +369,13 @@ export function bargeInStop(reason = "barge_in") {
 }
 
 async function runOfflineStt(timeoutMs, audioPayload = null) {
-  const body = audioPayload
-    ? { ...audioPayload, client_online: navigator.onLine }
-    : { client_online: navigator.onLine, timeout: Math.round(timeoutMs / 1000) };
-  let res = await apiJson("/api/stt", { method: "POST", body });
-  // If audio blob failed (e.g. no Vosk model in ~/models/), try Termux speech-to-text next
-  if (!res.ok && audioPayload) {
-    res = await apiJson("/api/stt", {
-      method: "POST",
-      body: { client_online: navigator.onLine, timeout: Math.round(timeoutMs / 1000) },
-    });
-  }
+  // When audio was already sent and failed, never auto-retry bare /api/stt
+  // (termux-speech-to-text is unavailable in AntiGem). Only call bare /api/stt
+  // when no audioPayload was provided.
+  const body = audioPayload === null
+    ? { client_online: navigator.onLine, timeout: Math.round(timeoutMs / 1000) }
+    : { ...audioPayload, client_online: navigator.onLine };
+  const res = await apiJson("/api/stt", { method: "POST", body });
   if (!res.ok) {
     throw new Error(res.error || "Offline speech recognition unavailable.");
   }
@@ -355,10 +393,10 @@ async function ensureMicPermission() {
   }
 }
 
-export async function recordAudioAndTranscribe({ maxMs = 6500, silenceMs = 1200, signal = null, autoStopSilence = true } = {}) {
+export async function recordAudioAndTranscribe({ maxMs = 6500, silenceMs = 1200, signal = null, autoStopSilence = true, skipStt = false } = {}) {
   stopSpeaking();
   if (!navigator.mediaDevices?.getUserMedia) {
-    return await runOfflineStt(maxMs);
+    return skipStt ? { ok: false, text: "", engine: "whisper.cpp" } : await runOfflineStt(maxMs);
   }
   let stream = null;
   try {
@@ -366,7 +404,7 @@ export async function recordAudioAndTranscribe({ maxMs = 6500, silenceMs = 1200,
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
     });
   } catch {
-    return await runOfflineStt(maxMs);
+    return skipStt ? { ok: false, text: "", engine: "whisper.cpp" } : await runOfflineStt(maxMs);
   }
 
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -374,7 +412,12 @@ export async function recordAudioAndTranscribe({ maxMs = 6500, silenceMs = 1200,
     const ctx = new AudioCtx();
     const src = ctx.createMediaStreamSource(stream);
     const proc = ctx.createScriptProcessor(4096, 1, 1);
+    const silentGain = ctx.createGain();
+    silentGain.gain.value = 0;
     const chunks = [];
+    const preroll = [];
+    const preRollMaxSamples = Math.round((ctx.sampleRate || 48000) * 0.35); // rolling ~350 ms pre-roll
+    let preRollSamples = 0;
     let speechStarted = false;
     let silentForMs = 0;
     let settled = false;
@@ -385,16 +428,27 @@ export async function recordAudioAndTranscribe({ maxMs = 6500, silenceMs = 1200,
         settled = true;
         clearTimeout(maxTimer);
         try { proc.disconnect(); } catch {}
+        try { silentGain.disconnect(); } catch {}
         try { src.disconnect(); } catch {}
         stream.getTracks().forEach((t) => t.stop());
         const rate = ctx.sampleRate || 48000;
         try { await ctx.close(); } catch {}
         try {
-          if (!chunks.length) {
+          if (!speechStarted || !chunks.length) {
             resolve({ ok: false, text: "", engine: "whisper.cpp" });
             return;
           }
           const wav = encodeWav16k(chunks, rate);
+          if (skipStt) {
+            resolve({
+              ok: true,
+              text: "",
+              engine: "whisper.cpp",
+              audio_base64: uint8ToBase64(wav),
+              mime_type: "audio/wav",
+            });
+            return;
+          }
           const sttRes = await runOfflineStt(maxMs, { audio_base64: uint8ToBase64(wav), mime_type: "audio/wav" });
           if (sttRes.ok && isEchoOfLastSpeech(sttRes.text)) {
             resolve({ ok: false, text: "", engine: sttRes.engine });
@@ -415,29 +469,54 @@ export async function recordAudioAndTranscribe({ maxMs = 6500, silenceMs = 1200,
         const ch = ev.inputBuffer.getChannelData(0);
         const copy = new Float32Array(ch.length);
         copy.set(ch);
+        let sum = 0;
+        for (let i = 0; i < copy.length; i++) sum += copy[i] * copy[i];
+        const rms = Math.sqrt(sum / copy.length);
+        const chunkMs = (copy.length / (ctx.sampleRate || 48000)) * 1000;
+        if (!speechStarted) {
+          if (rms <= 0.018) {
+            preroll.push(copy);
+            preRollSamples += copy.length;
+            while (preRollSamples > preRollMaxSamples && preroll.length > 0) {
+              preRollSamples -= preroll.shift().length;
+            }
+            return;
+          }
+          speechStarted = true;
+          for (const pre of preroll) chunks.push(pre);
+          preroll.length = 0;
+          preRollSamples = 0;
+          chunks.push(copy);
+          silentForMs = 0;
+          return;
+        }
         chunks.push(copy);
         if (autoStopSilence) {
-          let sum = 0;
-          for (let i = 0; i < copy.length; i++) sum += copy[i] * copy[i];
-          const rms = Math.sqrt(sum / copy.length);
-          const chunkMs = (copy.length / (ctx.sampleRate || 48000)) * 1000;
           if (rms > 0.018) {
-            speechStarted = true;
             silentForMs = 0;
-          } else if (speechStarted) {
+          } else {
             silentForMs += chunkMs;
             if (silentForMs >= silenceMs) finish();
           }
         }
       };
+      // src -> proc -> gain(0) -> destination: ScriptProcessor runs without speaker feedback.
       src.connect(proc);
-      proc.connect(ctx.destination);
+      proc.connect(silentGain);
+      silentGain.connect(ctx.destination);
     });
   }
 
   if (typeof MediaRecorder === "undefined") {
     stream.getTracks().forEach((t) => t.stop());
-    return await runOfflineStt(maxMs);
+    return skipStt
+      ? { ok: false, text: "", engine: "whisper.cpp", reason: "recorder_unsupported" }
+      : await runOfflineStt(maxMs);
+  }
+  if (skipStt) {
+    // Gemini Live needs 16 kHz PCM WAV; the MediaRecorder path only yields webm/ogg.
+    stream.getTracks().forEach((t) => t.stop());
+    return { ok: false, text: "", engine: "whisper.cpp", reason: "recorder_unsupported" };
   }
   const mimeType = MediaRecorder.isTypeSupported("audio/webm")
     ? "audio/webm"
@@ -599,11 +678,88 @@ function setLiveTalkUI(active, stateText = "", transcriptText = "") {
   if (chatBtn) chatBtn.setAttribute("aria-pressed", String(active));
   if (st && stateText) st.textContent = stateText;
   if (eng) {
-    eng.textContent = isOfflineSpeechMode()
-      ? "Engine: Termux Speech + TTS (Offline)"
-      : "Engine: Browser Speech (Online · Auto Termux offline)";
+    if (geminiLiveEnabled) {
+      eng.textContent = "Engine: Gemini Live (Local Fallback ready)";
+    } else {
+      eng.textContent = isOfflineSpeechMode()
+        ? "Engine: Termux Speech + TTS (Offline)"
+        : "Engine: Browser Speech (Online · Auto Termux offline)";
+    }
   }
   if (tr && transcriptText) tr.textContent = transcriptText;
+}
+
+function syncGeminiLiveButton() {
+  const btn = document.getElementById("liveTalkGeminiBtn");
+  if (!btn) return;
+  btn.setAttribute("aria-pressed", String(geminiLiveEnabled));
+  btn.textContent = geminiLiveEnabled ? "Gemini Live: On" : "Gemini Live: Off";
+}
+
+async function runGeminiLiveTurn(timeoutMs = 14000) {
+  const started = Date.now();
+  try {
+    const cap = await recordAudioAndTranscribe({
+      maxMs: Math.min(8000, timeoutMs),
+      silenceMs: 1100,
+      skipStt: true,
+    });
+    if (cap.reason === "recorder_unsupported") {
+      return { ok: false, degraded: true, fallback_reason: "recorder_unsupported" };
+    }
+    if (!cap.ok || !cap.audio_base64) {
+      return { ok: false, degraded: true, reason: "no_speech" };
+    }
+    const res = await apiJson("/api/voice/live/turn", {
+      method: "POST",
+      body: {
+        audio_base64: cap.audio_base64,
+        mime_type: cap.mime_type || "audio/wav",
+        language: "en-IN",
+        timeout: 10.0,
+      },
+    });
+    if (res && (res.silent || res.deferred || res.engine === "guard-defer")) {
+      return {
+        ok: false,
+        degraded: true,
+        reason: "guard_defer",
+        fallback_reason: res.fallback_reason || "guard_defer",
+      };
+    }
+    if (res && res.ok) {
+      const replyText = res.text || "";
+      let played = false;
+      if (res.audio_base64) {
+        played = await playAudioBase64(res.audio_base64, res.mime_type || "audio/wav");
+      }
+      if (played || replyText) {
+        lastSpokenText = replyText;
+        lastSpokenEndedAt = Date.now();
+        postVoiceMetric({
+          path: "live_turn",
+          ok: Boolean(played || replyText),
+          total_ms: Date.now() - started,
+          meta: { degraded: Boolean(res.degraded), fallback_reason: res.fallback_reason || "" },
+        });
+        return {
+          ok: true,
+          text: replyText,
+          degraded: Boolean(res.degraded),
+          fallback_reason: res.fallback_reason || "",
+          audioPlayed: Boolean(played),
+        };
+      }
+    }
+    return {
+      ok: false,
+      degraded: true,
+      fallback_reason: (res && (res.fallback_reason || res.error)) || "live_turn_failed",
+      text: (res && res.text) || "",
+    };
+  } catch (err) {
+    return { ok: false, degraded: true, fallback_reason: err?.message || "live_turn_failed" };
+  }
 }
 
 export function stopLiveTalk() {
@@ -631,6 +787,31 @@ export async function startLiveTalk() {
 
   while (liveTalkActive && !liveTalkAbort) {
     try {
+      if (geminiLiveEnabled) {
+        setOrbState("listening");
+        setLiveTalkUI(true, "Listening (Gemini Live)…", "Speak naturally — Gemini Live real-time audio…");
+        const liveTurn = await runGeminiLiveTurn(14000);
+        if (!liveTalkActive || liveTalkAbort) break;
+        if (liveTurn.ok) {
+          const label = liveTurn.degraded ? "Speaking (Local Fallback)…" : "Speaking (Gemini Live)…";
+          setLiveTalkUI(true, label, (liveTurn.text || "").slice(0, 140));
+          setOrbState("speaking");
+          if (!liveTurn.audioPlayed && liveTurn.text) {
+            await speakResponse(liveTurn.text, { forceSpeak: true });
+          }
+          await new Promise((r) => setTimeout(r, 250));
+          continue;
+        }
+        if (liveTurn.reason === "no_speech" || liveTurn.reason === "guard_defer") {
+          if (liveTurn.reason === "guard_defer") await new Promise((r) => setTimeout(r, 300));
+          continue;
+        }
+        setLiveTalkUI(
+          true,
+          "Gemini Live unavailable — local voice",
+          liveTurn.fallback_reason || "Falling back to Whisper + Piper",
+        );
+      }
       setOrbState("listening");
       setLiveTalkUI(true, "Listening…", "Waiting for your voice…");
       const cap = await captureVoiceTurn({
@@ -829,6 +1010,7 @@ export function isWakeActive() {
 }
 
 export function refreshVoiceIndicators() {
+  syncGeminiLiveButton();
   const sum = document.getElementById("voiceEngineSummary");
   if (!sum) return;
   const mode = voiceSettings.voice_engine_mode || "auto";
@@ -836,6 +1018,8 @@ export function refreshVoiceIndicators() {
     sum.textContent = "Force Termux Speech & TTS (even online)";
   } else if (mode === "browser_only") {
     sum.textContent = "Browser Web Speech only";
+  } else if (mode === "gemini_live") {
+    sum.textContent = "Gemini Live (Real-time Audio · Local Fallback)";
   } else {
     sum.textContent = navigator.onLine
       ? "Auto · Whisper.cpp / Browser online · Piper J.A.R.V.I.S."
@@ -856,4 +1040,24 @@ if (typeof window !== "undefined") {
   window.KyrosCallActive = (active) => {
     if (active) bargeInStop("call_active");
   };
+  window.KyrosRefreshVoiceEngine = () => {
+    geminiLiveEnabled = (voiceSettings.voice_engine_mode || "auto") === "gemini_live";
+    refreshVoiceIndicators();
+    syncGeminiLiveButton();
+  };
+  const bindGeminiButton = () => {
+    const btn = document.getElementById("liveTalkGeminiBtn");
+    if (!btn || btn.dataset.bound === "1") return;
+    btn.dataset.bound = "1";
+    btn.addEventListener("click", () => {
+      geminiLiveEnabled = !geminiLiveEnabled;
+      syncGeminiLiveButton();
+      toast(geminiLiveEnabled ? "Gemini Live enabled" : "Gemini Live off");
+    });
+  };
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bindGeminiButton, { once: true });
+  } else {
+    bindGeminiButton();
+  }
 }

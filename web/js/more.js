@@ -490,6 +490,7 @@ async function openVoiceSettingsInspector() {
 
     const modeSel = el("select", { className: "text-input" }, [
       el("option", { value: "auto", textContent: "Auto: Browser online / Termux Speech+TTS offline only" }),
+      el("option", { value: "gemini_live", textContent: "Gemini Live (Real-time Audio · Local Fallback)" }),
       el("option", { value: "force_termux", textContent: "Force Termux Speech & TTS (even online)" }),
       el("option", { value: "browser_only", textContent: "Browser Web Speech only" }),
     ]);
@@ -518,6 +519,7 @@ async function openVoiceSettingsInspector() {
       currentSettings = upd.settings;
       syncChatSettings(currentSettings);
       refreshVoiceIndicators();
+      if (typeof window !== "undefined" && window.KyrosRefreshVoiceEngine) window.KyrosRefreshVoiceEngine();
       closeInspector();
       toast("Voice engine settings updated");
     });

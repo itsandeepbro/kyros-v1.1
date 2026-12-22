@@ -59,6 +59,7 @@ _TOOL_DOMAIN_PATTERNS: Dict[str, re.Pattern[str]] = {
     "get_set_clipboard": re.compile(r"\b(clipboard|copied\s+text|paste\s+board)\b", re.I),
     "send_notification": re.compile(r"\b(send\s+(?:a\s+)?notification|notify\s+me|create\s+alert)\b", re.I),
     "open_android_app": re.compile(r"\b(open|launch|start|search\s+.+\s+on|play\s+.+\s+on)\b", re.I),
+    "set_device_timer": re.compile(r"\b(timer|set\s+(?:a\s+)?timer|\d+\s*(?:min|minute|minutes|sec|second|seconds|hour|hr|hrs)\s+timer)\b", re.I),
     "run_antigem_command": re.compile(r"\b(git\s+(?:status|log|branch|diff)|antigem\s+command|workspace\s+ls|list\s+files)\b", re.I),
     "forward_to_accessibility_service": re.compile(
         r"\b(tap|click|swipe|scroll|press|subscribe|go\s+home|go\s+back|recent\s+apps|take\s+screenshot|read\s+(?:the\s+)?screen|lock\s+screen|type|accessibility)\b",
@@ -120,10 +121,73 @@ def _percent_to_volume(raw: str) -> int:
     return max(0, min(15, num))
 
 
+_DURATION_UNIT_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b",
+    re.I,
+)
+
+
+def _parse_duration_seconds(text: str) -> int:
+    raw = str(text or "").strip().lower()
+    if not raw:
+        return 0
+    total = 0.0
+    for num, unit in _DURATION_UNIT_RE.findall(raw):
+        val = float(num)
+        u = unit[0]
+        if u == "h":
+            total += val * 3600.0
+        elif u == "m":
+            total += val * 60.0
+        else:
+            total += val
+    if total <= 0:
+        m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", raw)
+        if m:
+            if m.group(3) is not None:
+                total = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+            else:
+                total = int(m.group(1)) * 60 + int(m.group(2))
+    return max(0, min(86400, int(round(total))))
+
+
 def _fast_single_deterministic(cleaned: str) -> Optional[List[Dict[str, Any]]]:
     lower = cleaned.lower()
     if not cleaned:
         return None
+
+    # Timers ("set timer for 10 min", "10 minute timer", optional label)
+    m_timer = re.match(
+        r"^(?:set|start|create)\s+(?:a\s+|an\s+)?timer(?:\s+(?:for|of))?\s+(.+?)(?:\s+(?:called|labeled|labelled|named|for)\s+(.+))?$",
+        cleaned,
+        re.I,
+    )
+    if not m_timer:
+        m_timer = re.match(
+            r"^(.+?)\s+timer(?:\s+(?:called|labeled|labelled|named|for)\s+(.+))?$",
+            cleaned,
+            re.I,
+        )
+    if m_timer and "set_device_timer" in TOOL_MAP:
+        duration_text = m_timer.group(1).strip()
+        label = (m_timer.group(2) or "").strip()
+        secs = _parse_duration_seconds(duration_text)
+        if secs > 0:
+            return [{
+                "name": "set_device_timer",
+                "arguments": {"duration_text": duration_text, "seconds": secs, "label": label},
+            }]
+
+    # "type <text> in <app>" -> open app + accessibility type
+    m_type_in = re.match(r"^(?:type|write)\s+(.+?)\s+in\s+([a-zA-Z0-9 ._:-]+)$", cleaned, re.I)
+    if m_type_in and "open_android_app" in TOOL_MAP and "forward_to_accessibility_service" in TOOL_MAP:
+        typed_text = m_type_in.group(1).strip().strip('"\'')
+        app_name = m_type_in.group(2).strip()
+        if typed_text and app_name:
+            return [
+                {"name": "open_android_app", "arguments": {"app_name": app_name, "query": ""}},
+                {"name": "forward_to_accessibility_service", "arguments": {"instruction": "type " + typed_text}},
+            ]
 
     # Save contact ("save contact Mom 9876543210")
     m_save = re.match(
@@ -321,24 +385,27 @@ def _fast_deterministic_calls(prompt: str) -> Optional[List[Dict[str, Any]]]:
     clean = _norm_prompt(prompt)
     if not clean:
         return None
-    direct = _fast_single_deterministic(clean)
-    if direct:
-        return direct
 
-    # Multi-action device commands ("turn on flashlight and check battery")
-    if not re.match(r"^(?:call|dial|ring|send|save|add|store|open|launch|start)\b", clean, re.I):
+    # Multi-action device commands ("set timer for 10 min and open yt", "open clock and ...").
+    # Split first when every clause resolves independently; otherwise try single-command patterns
+    # such as "open youtube and search lofi".
+    if re.search(r"\s+(?:and\s+then|then|and)\s+", clean, re.I) and not re.match(
+        r"^(?:call|dial|ring|send|save|add|store)\b", clean, re.I
+    ):
         parts = [p.strip() for p in re.split(r"\s+(?:and\s+then|then|and)\s+", clean, flags=re.I) if p.strip()]
         if 2 <= len(parts) <= 4:
             combined: List[Dict[str, Any]] = []
+            all_ok = True
             for part in parts:
                 one = _fast_single_deterministic(part)
                 if not one:
-                    combined = []
+                    all_ok = False
                     break
                 combined.extend(one)
-            if combined:
+            if all_ok and combined:
                 return combined
-    return None
+
+    return _fast_single_deterministic(clean)
 
 
 _ENGINE_LOCK = threading.Lock()

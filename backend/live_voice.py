@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import socket
@@ -24,6 +25,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+import wave
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -47,6 +49,92 @@ DEFAULT_WHISPER_SERVER_URL = "http://127.0.0.1:8086"
 LOCAL_FALLBACK_TTS_VOICE = "en_GB-alan-medium"
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def pcm16_to_wav(pcm16_le: bytes, sample_rate: int = OUTPUT_SAMPLE_RATE_HZ) -> bytes:
+    """Wrap raw signed 16-bit little-endian mono PCM in a valid RIFF/WAVE container."""
+    pcm = bytes(pcm16_le or b"")
+    if len(pcm) % 2:
+        pcm = pcm[:-1]
+    data_len = len(pcm)
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_len,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        int(sample_rate),
+        int(sample_rate) * 2,
+        2,
+        16,
+        b"data",
+        data_len,
+    )
+    return header + pcm
+
+
+def wav_to_pcm16k(wav_bytes: bytes, target_rate: int = INPUT_SAMPLE_RATE_HZ) -> bytes:
+    """Decode a WAV blob, downmix to mono, resample to 16 kHz, and return PCM16 LE."""
+    raw_in = bytes(wav_bytes or b"")
+    if not raw_in:
+        raise ValueError("Empty WAV payload.")
+    with wave.open(io.BytesIO(raw_in), "rb") as wf:
+        channels = wf.getnchannels()
+        width = wf.getsampwidth()
+        rate = wf.getframerate()
+        frames = wf.getnframes()
+        if rate <= 0 or frames <= 0:
+            raise ValueError("WAV contains no audio frames.")
+        if (frames / float(rate)) > 30.0:
+            raise ValueError("WAV exceeds 30 second limit.")
+        raw = wf.readframes(frames)
+    if width == 1:
+        samples = [(b - 128) / 128.0 for b in raw]
+    elif width == 2:
+        samples = [v[0] / 32768.0 for v in struct.iter_unpack("<h", raw[: (len(raw) // 2) * 2])]
+    elif width == 3:
+        samples = []
+        for i in range(0, len(raw) - 2, 3):
+            samples.append(int.from_bytes(raw[i:i + 3], "little", signed=True) / 8388608.0)
+    elif width == 4:
+        samples = [v[0] / 2147483648.0 for v in struct.iter_unpack("<i", raw[: (len(raw) // 4) * 4])]
+    else:
+        raise ValueError(f"Unsupported WAV sample width: {width}")
+    if channels > 1:
+        mono = []
+        for i in range(0, len(samples) - channels + 1, channels):
+            mono.append(sum(samples[i:i + channels]) / channels)
+        samples = mono
+    if rate == target_rate:
+        out = samples
+    elif rate > target_rate:
+        ratio = rate / float(target_rate)
+        out_len = max(1, int(len(samples) / ratio))
+        out = []
+        for i in range(out_len):
+            start = int(i * ratio)
+            end = max(start + 1, min(len(samples), int((i + 1) * ratio)))
+            block = samples[start:end]
+            out.append(sum(block) / len(block) if block else 0.0)
+    else:
+        ratio = rate / float(target_rate)
+        out_len = max(1, int(len(samples) / ratio))
+        out = []
+        for i in range(out_len):
+            pos = i * ratio
+            idx = int(pos)
+            frac = pos - idx
+            a = samples[idx] if idx < len(samples) else 0.0
+            b = samples[idx + 1] if idx + 1 < len(samples) else a
+            out.append(a + (b - a) * frac)
+    buf = bytearray(len(out) * 2)
+    for i, sample in enumerate(out):
+        val = max(-32768, min(32767, int(round(sample * 32767.0))))
+        struct.pack_into("<h", buf, i * 2, val)
+    return bytes(buf)
 
 
 def _now_iso() -> str:
@@ -422,6 +510,17 @@ class LiveSession:
         self.touch()
         return sent
 
+    def send_text(self, text: str) -> None:
+        """Send one text user turn over the Live session."""
+        self._ensure_open()
+        self.ws.send_json({
+            "clientContent": {
+                "turns": [{"role": "user", "parts": [{"text": str(text or "")}]}],
+                "turnComplete": True,
+            }
+        })
+        self.touch()
+
     def interrupt(self) -> Dict[str, Any]:
         """Barge-in: stop model playback immediately by completing the client turn."""
         self._ensure_open()
@@ -504,6 +603,8 @@ class LiveSession:
         """Collect downlink 24 kHz PCM chunks/events until turnComplete or timeout."""
         deadline = self._clock() + max(0.1, float(timeout))
         audio_chunks: List[bytes] = []
+        text_parts: List[str] = []
+        input_text_parts: List[str] = []
         interrupted = False
         turn_complete = False
         events = 0
@@ -520,9 +621,19 @@ class LiveSession:
                 if sc.get("interrupted"):
                     interrupted = True
                     break
+                inp = sc.get("inputTranscription")
+                if isinstance(inp, dict) and inp.get("text"):
+                    input_text_parts.append(str(inp.get("text")))
+                out_tr = sc.get("outputTranscription")
+                if isinstance(out_tr, dict) and out_tr.get("text"):
+                    text_parts.append(str(out_tr.get("text")))
                 parts = ((sc.get("modelTurn") or {}).get("parts") or []) if isinstance(sc.get("modelTurn"), dict) else []
                 for part in parts:
-                    inline = part.get("inlineData") if isinstance(part, dict) else None
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("text"):
+                        text_parts.append(str(part.get("text")))
+                    inline = part.get("inlineData")
                     if isinstance(inline, dict) and inline.get("data"):
                         mime = str(inline.get("mimeType") or "")
                         if "audio" in mime or "pcm" in mime:
@@ -533,10 +644,12 @@ class LiveSession:
                 if sc.get("turnComplete") or sc.get("generationComplete"):
                     turn_complete = True
         return {
-            "ok": bool(audio_chunks) or turn_complete,
+            "ok": bool(audio_chunks) or bool(" ".join(text_parts).strip()) or turn_complete,
             "model": self.model,
             "output_rate_hz": self.OUTPUT_RATE_HZ,
             "audio_pcm": b"".join(audio_chunks),
+            "text": " ".join(" ".join(text_parts).split()).strip(),
+            "input_text": " ".join(" ".join(input_text_parts).split()).strip(),
             "events": events,
             "interrupted": interrupted,
             "turn_complete": turn_complete,
@@ -569,13 +682,19 @@ class LiveVoiceBridge:
         model: str = DEFAULT_LIVE_MODEL,
         probe_ttl: float = DEFAULT_PROBE_TTL_S,
         whisper_url: Optional[str] = None,
+        db: Any = None,
+        chat_fn: Any = None,
+        lfm_url: Optional[str] = None,
     ):
         self.guardian = guardian
         self.secret_store = secret_store
         self.voice_ops = voice_ops
+        self.db = db
+        self.chat_fn = chat_fn
         self.model = str(model or DEFAULT_LIVE_MODEL)
         self.probe_ttl = max(30.0, float(probe_ttl))
         self.whisper_url = (whisper_url or os.environ.get("KYROS_WHISPER_SERVER_URL") or DEFAULT_WHISPER_SERVER_URL).rstrip("/")
+        self.lfm_url = (lfm_url or os.environ.get("KYROS_LFM_BASE_URL") or "http://127.0.0.1:8080/v1").rstrip("/")
         self._lock = threading.RLock()
         self._last_probe: Optional[Dict[str, Any]] = None
 
@@ -763,6 +882,8 @@ class LiveVoiceBridge:
                 "setup": {
                     "model": f"models/{self.model}",
                     "generationConfig": {"responseModalities": ["AUDIO"]},
+                    "inputAudioTranscription": {},
+                    "outputAudioTranscription": {},
                     "systemInstruction": {
                         "parts": [{"text": "You are KYROS, a concise voice assistant. Reply in the user's language."}]
                     },
@@ -861,3 +982,290 @@ class LiveVoiceBridge:
             return res
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "engine": "piper", "degraded": True, "error": str(exc)}
+
+    def _record_live_metric(self, sample: Dict[str, Any]) -> None:
+        if self.voice_ops is None:
+            return
+        try:
+            self.voice_ops.record_metrics(sample, source="live_turn")
+        except Exception:
+            pass
+
+    def _save_chat_turn(
+        self,
+        user_text: str,
+        assistant_text: str,
+        model_used: str = "gemini-live",
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        if self.db is None:
+            return ""
+        try:
+            conv_id = ""
+            convs = self.db.list_conversations() or []
+            existing = next((c for c in convs if c.get("title") == "Voice & HUD"), None)
+            if existing:
+                conv_id = str(existing.get("id") or "")
+            else:
+                created = self.db.create_conversation(
+                    title="Voice & HUD", agent_id="maya", model_id="lfm2.5-230m"
+                )
+                conv_id = str(created.get("id") or "")
+            if conv_id:
+                if user_text:
+                    self.db.add_message(conv_id, "user", user_text, meta={"source": "gemini_live"})
+                if assistant_text:
+                    self.db.add_message(conv_id, "assistant", assistant_text, model_used=model_used, meta=meta or {})
+            return conv_id
+        except Exception:
+            return ""
+
+    def _local_chat(self, user_text: str, timeout: float = 6.0, language: str = "en-IN") -> Dict[str, Any]:
+        """Normal local chat/LFM fallback when Live is unavailable."""
+        if callable(self.chat_fn):
+            try:
+                out = self.chat_fn(user_text, language)
+                if isinstance(out, dict):
+                    return out
+                return {"ok": bool(out), "text": str(out or ""), "engine": "chat_fn"}
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "text": "", "engine": "chat_fn", "error": str(exc)}
+        url = f"{self.lfm_url}/chat/completions"
+        payload = {
+            "model": "LFM2.5-230M-Q4_K_M.gguf",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are KYROS (Kairos), an offline-capable J.A.R.V.I.S.-style personal AI assistant. "
+                        "Be calm, concise, loyal, and context-aware. Never fabricate tool executions."
+                    ),
+                },
+                {"role": "user", "content": user_text},
+            ],
+            "max_tokens": 192,
+            "temperature": 0.4,
+            "stream": False,
+        }
+        try:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=max(0.5, float(timeout))) as resp:
+                body = json.loads(resp.read().decode("utf-8", "replace"))
+            choices = body.get("choices") or []
+            text = ""
+            if choices and isinstance(choices[0], dict):
+                msg = choices[0].get("message") or {}
+                text = str(msg.get("content") or "").strip()
+            return {"ok": bool(text), "text": text, "engine": "lfm-local", "endpoint": url}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "text": "", "engine": "lfm-local", "endpoint": url, "error": str(exc)}
+
+    def _degraded_turn(
+        self,
+        pcm: bytes,
+        user_text: str,
+        language: str,
+        timeout: float,
+        fallback_reason: str,
+        started: float,
+        fallback: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        stt_res: Optional[Dict[str, Any]] = None
+        stt_started = time.monotonic()
+        if not user_text and pcm:
+            wav = pcm16_to_wav(pcm, INPUT_SAMPLE_RATE_HZ)
+            stt_res = self.transcribe_local(wav, timeout=min(8.0, max(1.0, float(timeout))))
+            user_text = str((stt_res or {}).get("text") or "").strip()
+        stt_ms = round((time.monotonic() - stt_started) * 1000.0, 2) if stt_res is not None else 0.0
+        if not user_text:
+            total_ms = round((time.monotonic() - started) * 1000.0, 2)
+            self._record_live_metric({
+                "path": "live_turn",
+                "ok": False,
+                "stt_ms": stt_ms or None,
+                "route_ms": 0,
+                "first_token_ms": 0,
+                "first_audio_ms": 0,
+                "total_ms": total_ms,
+                "meta": {"engine": "local-fallback", "degraded": True, "fallback_reason": fallback_reason},
+            })
+            return {
+                "ok": False,
+                "degraded": True,
+                "fallback_reason": fallback_reason,
+                "error": (stt_res or {}).get("error") or "Could not transcribe audio.",
+                "text": "",
+                "user_text": "",
+                "engine": "local-fallback",
+                "fallback": fallback or self.local_fallback(fallback_reason),
+            }
+        chat_started = time.monotonic()
+        chat_res = self._local_chat(user_text, timeout=min(6.0, max(1.0, float(timeout))), language=language)
+        route_ms = round((time.monotonic() - chat_started) * 1000.0, 2)
+        reply_text = str((chat_res or {}).get("text") or "").strip()
+        if not reply_text:
+            reply_text = "Local fallback is active, but the local chat model did not respond."
+        tts_res = self.synthesize_local(reply_text)
+        total_ms = round((time.monotonic() - started) * 1000.0, 2)
+        audio_b64 = str((tts_res or {}).get("audio_base64") or "")
+        conv_id = self._save_chat_turn(
+            user_text,
+            reply_text,
+            model_used=str((chat_res or {}).get("engine") or "local-fallback"),
+            meta={"source": "gemini_live_fallback", "fallback_reason": fallback_reason},
+        )
+        self._record_live_metric({
+            "path": "live_turn",
+            "ok": True,
+            "stt_ms": stt_ms or None,
+            "route_ms": route_ms,
+            "first_token_ms": route_ms,
+            "first_audio_ms": total_ms,
+            "total_ms": total_ms,
+            "meta": {
+                "engine": "local-fallback",
+                "degraded": True,
+                "fallback_reason": fallback_reason,
+                "stt_engine": (stt_res or {}).get("engine"),
+                "tts_ok": bool((tts_res or {}).get("ok")),
+            },
+        })
+        return {
+            "ok": True,
+            "degraded": True,
+            "fallback_reason": str(fallback_reason or "live_unavailable"),
+            "text": reply_text,
+            "user_text": user_text,
+            "audio_base64": audio_b64,
+            "mime_type": str((tts_res or {}).get("mime_type") or "audio/wav"),
+            "engine": "local-fallback",
+            "stt": stt_res or {},
+            "tts": tts_res or {},
+            "conversation_id": conv_id,
+            "language": str(language or "en-IN"),
+            "latency_ms": {"stt_ms": stt_ms, "route_ms": route_ms, "total_ms": total_ms},
+            "fallback": fallback or self.local_fallback(fallback_reason),
+        }
+
+    def run_turn(
+        self,
+        audio_pcm16: bytes = b"",
+        text: str = "",
+        language: str = "en-IN",
+        timeout: float = 10.0,
+    ) -> Dict[str, Any]:
+        """Run one Gemini Live turn with guard + quota gating and clean local fallback."""
+        started = time.monotonic()
+        pcm = bytes(audio_pcm16 or b"")
+        user_text = str(text or "").strip()
+        if self.voice_ops is not None:
+            try:
+                decision = self.voice_ops.guard_decision(user_text)
+                if not decision.get("speak"):
+                    return {
+                        "ok": True,
+                        "speak": False,
+                        "silent": True,
+                        "deferred": True,
+                        "engine": "guard-defer",
+                        "guard": decision,
+                        "decision": decision,
+                        "degraded": False,
+                        "fallback_reason": "guard_defer",
+                    }
+            except Exception:
+                pass
+        if not pcm and not user_text:
+            return {"ok": False, "degraded": False, "error": "Either audio_pcm16 or text is required."}
+        session: Optional[LiveSession] = None
+        try:
+            opened = self.start(
+                user_text,
+                language=language,
+                idle_timeout=max(2.0, min(float(timeout), 15.0)),
+                max_duration=max(5.0, float(timeout) + 2.0),
+                connect_timeout=min(6.0, max(1.0, float(timeout))),
+            )
+            if opened.get("deferred") or opened.get("silent"):
+                return opened
+            if not opened.get("ok") or not isinstance(opened.get("session"), LiveSession):
+                raise LiveUnavailable(
+                    str(opened.get("reason") or "live_unavailable"),
+                    dict(opened.get("fallback") or {}),
+                )
+            session = opened["session"]
+            if pcm:
+                session.send_audio_pcm(pcm)
+                try:
+                    session.ws.send_json({"realtimeInput": {"audioStreamEnd": True}})
+                except Exception:
+                    pass
+            else:
+                session.send_text(user_text)
+            turn = session.receive_turn(timeout=max(1.0, float(timeout)))
+            reply_text = str(turn.get("text") or "").strip()
+            if not user_text:
+                user_text = str(turn.get("input_text") or "").strip()
+            out_pcm = bytes(turn.get("audio_pcm") or b"")
+            if not reply_text and out_pcm:
+                tr = self.transcribe_local(
+                    pcm16_to_wav(out_pcm, OUTPUT_SAMPLE_RATE_HZ),
+                    timeout=min(4.0, max(1.0, float(timeout))),
+                )
+                reply_text = str((tr or {}).get("text") or "").strip()
+            if not reply_text and not out_pcm:
+                raise LiveUnavailable("live_empty_response", self.local_fallback("live_empty_response"))
+            wav_bytes = pcm16_to_wav(out_pcm, OUTPUT_SAMPLE_RATE_HZ) if out_pcm else b""
+            elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+            conv_id = self._save_chat_turn(
+                user_text or "(voice input)",
+                reply_text or "(voice reply)",
+                model_used="gemini-live",
+                meta={"source": "gemini_live"},
+            )
+            self._record_live_metric({
+                "path": "live_turn",
+                "ok": True,
+                "route_ms": elapsed_ms,
+                "first_token_ms": elapsed_ms,
+                "first_audio_ms": elapsed_ms,
+                "total_ms": elapsed_ms,
+                "meta": {"engine": "gemini-live", "model": self.model, "degraded": False},
+            })
+            return {
+                "ok": True,
+                "degraded": False,
+                "fallback_reason": "",
+                "text": reply_text,
+                "user_text": user_text,
+                "audio_base64": base64.b64encode(wav_bytes).decode("ascii") if wav_bytes else "",
+                "mime_type": "audio/wav",
+                "audio_rate_hz": OUTPUT_SAMPLE_RATE_HZ,
+                "engine": "gemini-live",
+                "model": self.model,
+                "language": str(language or "en-IN"),
+                "conversation_id": conv_id,
+                "latency_ms": {"total_ms": elapsed_ms},
+                "session": session.status(),
+            }
+        except LiveUnavailable as exc:
+            return self._degraded_turn(pcm, user_text, language, timeout, exc.reason, started, exc.fallback)
+        except Exception as exc:  # noqa: BLE001
+            return self._degraded_turn(
+                pcm, user_text, language, timeout, f"live_error:{_redact(str(exc))}", started, {}
+            )
+        finally:
+            if session is not None:
+                try:
+                    session.send_goodbye()
+                except Exception:
+                    pass
+                try:
+                    session.close("turn_complete")
+                except Exception:
+                    pass

@@ -96,7 +96,7 @@ from .termux_bridge import (
     transcribe_audio_blob,
 )
 from .device_tools import make_phone_call
-from .live_voice import LiveVoiceBridge, LiveUnavailable
+from .live_voice import LiveVoiceBridge, LiveUnavailable, wav_to_pcm16k
 from .providers import is_chat_capable_model
 from .voice_ops import VoiceOps, configure_pronunciation_store
 from .web_search import run_web_search
@@ -645,7 +645,9 @@ class KyrosHandler(BaseHTTPRequestHandler):
         )
         sys_prompt = (
             f"{sys_prompt} Never apologize with 'Sorry sir, I have...' or fabricate device/channel data — "
-            "answer directly and write any full https:// link completely without shortening."
+            "answer directly and write any full https:// link completely without shortening. "
+            "NEVER fabricate 'Needle 3 offline device action', tool execution confirmations, or `a11y_...` JSON payloads when no tool actually ran. "
+            "Only report a device action when a real tool result confirms it."
         )
         if source == "voice":
             sys_prompt = f"{sys_prompt} Answer concisely in 1 to 3 crisp spoken sentences without markdown bullets.".strip()
@@ -1640,6 +1642,52 @@ class KyrosHandler(BaseHTTPRequestHandler):
                 self._error(500, f"Gemini Live probe failed: {exc}")
                 return
             self._json({"ok": bool(result.get("ok")), "probe": result, "status": self.live_voice.status()})
+            return
+
+        if path == "/api/voice/live/turn" and method == "POST":
+            text = str(body.get("text") or "").strip()
+            audio_b64 = str(body.get("audio_base64") or "").strip()
+            if not text and not audio_b64:
+                self._error(400, "Either audio_base64 or text is required.")
+                return
+            decision = self.voice_ops.guard_decision(text)
+            if not decision.get("speak"):
+                self._json({
+                    "ok": True,
+                    "speak": False,
+                    "silent": True,
+                    "deferred": True,
+                    "engine": "guard-defer",
+                    "guard": decision,
+                    "decision": decision,
+                    "degraded": False,
+                    "fallback_reason": "guard_defer",
+                })
+                return
+            audio_pcm16 = b""
+            if audio_b64:
+                try:
+                    raw_audio = base64.b64decode(audio_b64, validate=False)
+                    audio_pcm16 = wav_to_pcm16k(raw_audio)
+                except Exception as exc:  # noqa: BLE001
+                    self._error(400, f"Invalid audio_base64 WAV payload: {exc}")
+                    return
+            gate = self.live_voice.quota_gate()
+            try:
+                result = self.live_voice.run_turn(
+                    audio_pcm16=audio_pcm16,
+                    text=text,
+                    language=str(body.get("language") or "en-IN"),
+                    timeout=min(20.0, max(1.0, float(body.get("timeout") or 10.0))),
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._error(500, f"Gemini Live turn failed: {exc}")
+                return
+            if isinstance(result, dict):
+                result.setdefault("quota_gate", gate)
+                if result.get("degraded") and not result.get("fallback_reason"):
+                    result["fallback_reason"] = str(gate.get("reason") or "live_unavailable")
+            self._json(result)
             return
 
         if path == "/api/voice/stt" and method == "POST":
@@ -2901,6 +2949,7 @@ class KyrosHandler(BaseHTTPRequestHandler):
         sys_parts = [
             persona,
             "NEVER begin with 'Sorry sir, I have...' apologies or invent excuses, fake metrics, or fake URLs. Include full https:// URLs when sharing links.",
+            "NEVER fabricate 'Needle 3 offline device action', tool execution confirmations, or `a11y_...` JSON payloads when no tool actually ran. Only report device actions confirmed by a tool result.",
             f"Current local time: {now_local}. Termux/Android device RAM free: {ram_avail_gb}/{ram_tot_gb}, storage free: {disk_avail_gb}.",
             "You have access to Termux & Needle/Artemis tools (`open <app>`, `search <query> on <app>`, `device info`, `battery`, `study progress`, `text hierarchy`, `git status`, `ls`, `read file <path>`). Never fabricate device data, file contents, or web sources.",
             "When the user asks you to make, create, build, refine, or run an interactive web app, game, or UI, output ONE complete self-contained HTML file (`<!DOCTYPE html>...</html>` with inline CSS and JS) inside a single ```html code block starting with `<!-- kyros-app: name.html -->`. KYROS will save and run it live automatically.",
@@ -3115,24 +3164,105 @@ def _call_needle_router(
         return None
 
 
-def _format_needle_reply(needle_res: Dict[str, Any]) -> str:
-    conf = needle_res.get("confidence")
-    conf_str = f" (confidence {conf:.2f})" if isinstance(conf, (int, float)) else ""
-    lines = [f"Needle 3 offline device action{conf_str}:"]
-    for item in needle_res.get("results") or []:
-        tname = item.get("tool") or "tool"
-        out = item.get("output") if isinstance(item.get("output"), dict) else item
-        ok = out.get("ok", True)
-        if not ok:
-            lines.append(f"- `{tname}` failed: {out.get('stderr') or out.get('error') or out.get('reason') or 'error'}")
-        elif "data" in out and out["data"] is not None:
-            lines.append(f"- `{tname}`: {json.dumps(out['data'], ensure_ascii=False)}")
-        elif out.get("stdout"):
-            lines.append(f"- `{tname}`: {out['stdout']}")
+def _human_tool_name(tool_name: str) -> str:
+    return str(tool_name or "device action").replace("_", " ").strip().capitalize()
+
+
+def _format_needle_success(tool_name: str, out: Dict[str, Any], item: Dict[str, Any]) -> str:
+    data = out.get("data") if isinstance(out.get("data"), dict) else {}
+    if tool_name == "open_android_app":
+        app = str(out.get("app") or out.get("package") or "app")
+        query = str(out.get("query") or "").strip()
+        msg = f"Opened {app}" + (f" for '{query}'" if query else "")
+        if out.get("background_launch_blocked"):
+            msg += " (background launch blocked by Android; open it manually)"
+        return msg + "."
+    if tool_name == "set_device_timer":
+        secs = out.get("seconds")
+        label = str(out.get("label") or "").strip()
+        if isinstance(secs, (int, float)) and secs > 0:
+            total = int(secs)
+            if total >= 3600 and total % 3600 == 0:
+                dur = f"{total // 3600} hour" + ("s" if total // 3600 != 1 else "")
+            elif total >= 60 and total % 60 == 0:
+                dur = f"{total // 60} minute" + ("s" if total // 60 != 1 else "")
+            else:
+                dur = f"{total} second" + ("s" if total != 1 else "")
         else:
-            summary = {k: v for k, v in out.items() if k not in ("ok", "returncode", "stdout", "stderr", "command")}
-            lines.append(f"- `{tname}`: {json.dumps(summary or {'ok': True}, ensure_ascii=False)}")
-    return "\n".join(lines)
+            dur = str(out.get("duration_text") or "the requested time").strip()
+        return f"Timer set for {dur}" + (f" ({label})." if label else ".")
+    if tool_name == "forward_to_accessibility_service":
+        instruction = str(out.get("instruction") or out.get("message") or data.get("instruction") or "UI action").strip()
+        if out.get("connected"):
+            return f"Sent '{instruction}' to Kyros Accessibility Service."
+        return f"Queued '{instruction}' for Kyros Accessibility Service."
+    if tool_name == "toggle_flashlight":
+        return f"Flashlight {str(out.get('state') or 'toggled').upper()}."
+    if tool_name == "set_brightness":
+        return f"Brightness set to {out.get('brightness') or data.get('brightness') or 'auto'}."
+    if tool_name == "set_volume":
+        return f"Volume set to {out.get('level', data.get('level', '?'))} for {out.get('stream') or data.get('stream') or 'media'}."
+    if tool_name == "vibrate_phone":
+        return f"Vibrating for {out.get('duration_ms') or data.get('duration_ms') or 400} ms."
+    if tool_name == "speak_tts":
+        return f"Speaking: {str(out.get('text') or data.get('text') or 'done').strip()[:120]}."
+    if tool_name == "send_notification":
+        return f"Notification sent: {str(out.get('title') or 'KYROS')} {str(out.get('content') or '').strip()}".strip() + "."
+    if tool_name == "get_battery_status":
+        pct = data.get("percentage")
+        status = data.get("status")
+        if pct is not None:
+            return f"Battery is {pct}%" + (f" ({status})." if status else ".")
+    if tool_name == "get_gps_location":
+        lat, lon = data.get("latitude"), data.get("longitude")
+        if lat is not None and lon is not None:
+            return f"Location: {lat}, {lon}."
+    if tool_name == "get_set_clipboard":
+        txt = str(data.get("text") or out.get("text") or "").strip()
+        if txt:
+            return f"Clipboard: {txt[:160]}."
+    if tool_name == "send_sms":
+        return f"SMS sent to {out.get('phone_number') or data.get('phone_number') or 'contact'}."
+    if tool_name == "make_phone_call":
+        who = out.get("contact_name") or out.get("phone_number") or data.get("contact_name") or data.get("phone_number") or "number"
+        return f"Calling {who}."
+    if tool_name == "search_contacts":
+        items = data.get("results") if isinstance(data.get("results"), list) else data.get("contacts")
+        if isinstance(items, list):
+            names = [str(c.get("name") or c.get("phone") or "") for c in items[:3] if isinstance(c, dict)]
+            if names:
+                return "Contacts: " + ", ".join(n for n in names if n) + "."
+        return "Contacts searched."
+    stdout = str(out.get("stdout") or "").strip()
+    if stdout:
+        first = stdout.splitlines()[0].strip()
+        if first and not first.startswith(("{", "[")):
+            return f"{_human_tool_name(tool_name)}: {first[:160]}"
+    if data:
+        parts = [f"{k}={v}" for k, v in data.items() if isinstance(v, (str, int, float, bool))][:4]
+        if parts:
+            return f"{_human_tool_name(tool_name)}: " + ", ".join(parts)
+    return f"{_human_tool_name(tool_name)} completed."
+
+
+def _format_needle_reply(needle_res: Dict[str, Any]) -> str:
+    results = needle_res.get("results") or []
+    if not results:
+        return "No device action ran."
+    lines: List[str] = []
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        tname = str(item.get("tool") or "device_action")
+        raw_out = item.get("output") if isinstance(item.get("output"), dict) else item
+        out = raw_out if isinstance(raw_out, dict) else {}
+        ok = out.get("ok", item.get("ok", True))
+        if not ok:
+            err = str(out.get("stderr") or out.get("error") or out.get("reason") or item.get("error") or "action failed").strip()
+            lines.append(f"{_human_tool_name(tname)} failed: {err[:160]}")
+            continue
+        lines.append(_format_needle_success(tname, out, item))
+    return "\n".join(lines) if lines else "No device action ran."
 
 
 def _format_tool_reply(tool_id: str, tool_res: Dict[str, Any]) -> str:
@@ -3293,7 +3423,7 @@ def build_server(
     secret_store = SecretStore(config.data_dir / "secrets.json")
     voice_ops = VoiceOps(db)
     configure_pronunciation_store(voice_ops)
-    live_voice = LiveVoiceBridge(guardian=guardian, secret_store=secret_store, voice_ops=voice_ops)
+    live_voice = LiveVoiceBridge(guardian=guardian, secret_store=secret_store, voice_ops=voice_ops, db=db)
     bridge_token = load_or_create_bridge_token(config.data_dir / ".bridge_token")
     code = pairing_code or generate_pairing_code()
     sessions = SessionManager(code, bridge_token)

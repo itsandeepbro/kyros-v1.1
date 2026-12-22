@@ -2575,5 +2575,293 @@ class KyrosV1Tests(unittest.TestCase):
         self.assertEqual(st, 400)
 
 
+    # ------------------------------------------------------------------
+    # Phase 4 targeted fixes: Live turn, Whisper/Vosk, timer/compound, JS
+    # ------------------------------------------------------------------
+    def test_phase4_fix_live_turn_success_guard_and_local_fallback(self):
+        import base64
+        import io
+        import wave
+        from backend import live_voice as lv
+
+        auth = self._pair_cookie()
+
+        st, _, _ = self._req("/api/voice/live/turn", "POST", {"text": "hi"})
+        self.assertEqual(st, 401)
+
+        # Guard mute (DND) blocks Live turn without opening a session
+        st, _, raw = self._req("/api/voice/guard", "POST", {"dnd": True}, headers=auth)
+        self.assertEqual(st, 200)
+        st, _, raw = self._req("/api/voice/live/turn", "POST", {"text": "hello"}, headers=auth)
+        self.assertEqual(st, 200)
+        guard_body = json.loads(raw)
+        self.assertTrue(guard_body["silent"])
+        self.assertEqual(guard_body["engine"], "guard-defer")
+        self._req("/api/voice/guard", "POST", {"dnd": False}, headers=auth)
+
+        # Success: 48 kHz stereo WAV converts to 16 kHz PCM, mocked Live session replies
+        bridge = self.ctx["live_voice"]
+
+        class FakeWS:
+            def __init__(self):
+                self.sent = []
+                self.closed = False
+
+            def send_json(self, obj):
+                self.sent.append(obj)
+
+            def close(self):
+                self.closed = True
+
+        fake_ws = FakeWS()
+        fake_session = lv.LiveSession(
+            fake_ws, lv.DEFAULT_LIVE_MODEL, idle_timeout=5.0, max_duration=30.0
+        )
+        fake_session.receive_turn = lambda timeout=3.0: {
+            "ok": True,
+            "model": lv.DEFAULT_LIVE_MODEL,
+            "output_rate_hz": 24000,
+            "audio_pcm": b"\x10\x00" * 2400,
+            "text": "Live reply from Gemini.",
+            "input_text": "Hello live",
+            "events": 1,
+            "interrupted": False,
+            "turn_complete": True,
+            "closed": False,
+        }
+        wav_buf = io.BytesIO()
+        with wave.open(wav_buf, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(48000)
+            wf.writeframes(b"\x00\x10\x00\x10" * 4800)
+        wav_b64 = base64.b64encode(wav_buf.getvalue()).decode("ascii")
+
+        with patch.object(
+            bridge,
+            "start",
+            return_value={"ok": True, "session": fake_session, "model": lv.DEFAULT_LIVE_MODEL},
+        ):
+            st, _, raw = self._req(
+                "/api/voice/live/turn",
+                "POST",
+                {"audio_base64": wav_b64, "language": "en-IN"},
+                headers=auth,
+            )
+        self.assertEqual(st, 200)
+        body = json.loads(raw)
+        self.assertTrue(body["ok"])
+        self.assertFalse(body["degraded"])
+        self.assertEqual(body["text"], "Live reply from Gemini.")
+        self.assertEqual(body["mime_type"], "audio/wav")
+        self.assertTrue(base64.b64decode(body["audio_base64"]).startswith(b"RIFF"))
+        sent_media = [
+            m
+            for msg in fake_ws.sent
+            for m in (msg.get("realtimeInput", {}).get("mediaChunks") or [])
+        ]
+        self.assertTrue(any("rate=16000" in m.get("mimeType", "") for m in sent_media))
+        self.assertTrue(any(s.get("clientContent", {}).get("turnComplete") is True for s in fake_ws.sent))
+        self.assertTrue(fake_session.closed)
+
+        # User + assistant messages persisted into SQLite chat history
+        convs = self.ctx["db"].list_conversations()
+        conv = next(c for c in convs if c.get("title") == "Voice & HUD")
+        conv_full = self.ctx["db"].get_conversation(conv["id"])
+        messages = conv_full.get("messages") or []
+        self.assertTrue(any(m["role"] == "user" for m in messages))
+        self.assertTrue(any(m["role"] == "assistant" and m["content"] == "Live reply from Gemini." for m in messages))
+
+        # Degraded fallback: transcribe_local -> local LFM chat -> Piper TTS
+        with (
+            patch.object(
+                bridge,
+                "start",
+                return_value={
+                    "ok": False,
+                    "reason": "guardian_throttled",
+                    "fallback": bridge.local_fallback("guardian_throttled"),
+                },
+            ),
+            patch.object(
+                bridge,
+                "transcribe_local",
+                return_value={"ok": True, "text": "what time is it", "engine": "whisper-server"},
+            ) as tr_mock,
+            patch.object(
+                bridge,
+                "_local_chat",
+                return_value={"ok": True, "text": "It is noon, sir.", "engine": "lfm-local"},
+            ) as chat_mock,
+            patch.object(
+                bridge,
+                "synthesize_local",
+                return_value={
+                    "ok": True,
+                    "audio_base64": "UklGRg==",
+                    "mime_type": "audio/wav",
+                    "engine": "piper",
+                },
+            ) as tts_mock,
+        ):
+            st, _, raw = self._req(
+                "/api/voice/live/turn",
+                "POST",
+                {"audio_base64": wav_b64},
+                headers=auth,
+            )
+        self.assertEqual(st, 200)
+        fb = json.loads(raw)
+        self.assertTrue(fb["ok"])
+        self.assertTrue(fb["degraded"])
+        self.assertEqual(fb["fallback_reason"], "guardian_throttled")
+        self.assertEqual(fb["text"], "It is noon, sir.")
+        self.assertEqual(fb["audio_base64"], "UklGRg==")
+        tr_mock.assert_called_once()
+        chat_mock.assert_called_once()
+        tts_mock.assert_called_once()
+
+        st, _, raw = self._req("/api/voice/metrics?source=live_turn", headers=auth)
+        self.assertEqual(st, 200)
+        metrics = json.loads(raw)
+        self.assertGreaterEqual(metrics["count"], 2)
+        self.assertTrue(any(m["meta"].get("degraded") is True for m in metrics["recent"]))
+
+    def test_phase4_fix_needle_timer_compound_type_and_format(self):
+        from backend.device_tools import _parse_timer_duration, set_device_timer
+        from backend.needle_router import _fast_deterministic_calls
+        from backend.server import _format_needle_reply
+
+        self.assertEqual(_parse_timer_duration("10 min"), 600)
+        self.assertEqual(_parse_timer_duration("1 hour 30 min"), 5400)
+        self.assertEqual(_parse_timer_duration("", 45), 45)
+
+        calls = _fast_deterministic_calls("set timer for 10 min")
+        self.assertEqual(calls[0]["name"], "set_device_timer")
+        self.assertEqual(calls[0]["arguments"]["seconds"], 600)
+
+        calls2 = _fast_deterministic_calls("10 minute timer")
+        self.assertEqual(calls2[0]["arguments"]["seconds"], 600)
+
+        compound = _fast_deterministic_calls("set timer for 10 min and open yt")
+        self.assertEqual([c["name"] for c in compound], ["set_device_timer", "open_android_app"])
+        self.assertEqual(compound[0]["arguments"]["seconds"], 600)
+        self.assertEqual(compound[1]["arguments"]["app_name"], "yt")
+
+        compound_open = _fast_deterministic_calls("open clock and set timer for 5 min")
+        self.assertEqual([c["name"] for c in compound_open], ["open_android_app", "set_device_timer"])
+
+        typed = _fast_deterministic_calls("type hello in termux")
+        self.assertEqual([c["name"] for c in typed], ["open_android_app", "forward_to_accessibility_service"])
+        self.assertEqual(typed[0]["arguments"]["app_name"], "termux")
+        self.assertEqual(typed[1]["arguments"]["instruction"], "type hello")
+
+        with (
+            patch(
+                "backend.device_tools._run_cmd",
+                return_value={"ok": True, "returncode": 0, "stdout": "", "stderr": "", "command": "am"},
+            ) as run_mock,
+            patch("backend.device_tools._resolve_bin", return_value=""),
+        ):
+            timer_res = set_device_timer(duration_text="10 min", label="tea")
+        self.assertTrue(timer_res["ok"])
+        self.assertEqual(timer_res["seconds"], 600)
+        argv = run_mock.call_args.args[0]
+        self.assertIn("android.intent.action.SET_TIMER", argv)
+        self.assertIn("android.intent.extra.alarm.LENGTH", argv)
+        self.assertIn("600", argv)
+        self.assertIn("android.intent.extra.alarm.SKIP_UI", argv)
+        self.assertIn("true", argv)
+        self.assertIn("android.intent.action.SET_TIMER", timer_res["launch_intent_url"])
+        self.assertIn("LENGTH=600", timer_res["launch_intent_url"])
+
+        formatted = _format_needle_reply({
+            "ok": True,
+            "routed": "needle",
+            "results": [
+                {"tool": "set_device_timer", "output": {"ok": True, "seconds": 600, "label": "tea"}},
+                {
+                    "tool": "forward_to_accessibility_service",
+                    "output": {
+                        "ok": True,
+                        "queued": True,
+                        "item": {"id": "a11y_abc123", "action": "type"},
+                        "instruction": "type hello",
+                    },
+                },
+                {"tool": "open_android_app", "output": {"ok": True, "app": "termux", "package": "com.termux", "query": ""}},
+            ],
+        })
+        self.assertIn("Timer set for 10 minutes", formatted)
+        self.assertIn("type hello", formatted)
+        self.assertIn("Opened termux", formatted)
+        self.assertNotIn("{", formatted)
+        self.assertNotIn("a11y_", formatted)
+        self.assertNotIn('"queued"', formatted)
+        self.assertNotIn("Needle 3 offline device action", formatted)
+
+        server_src = (Path(__file__).resolve().parent.parent / "backend" / "server.py").read_text(encoding="utf-8")
+        self.assertIn("NEVER fabricate 'Needle 3 offline device action'", server_src)
+        self.assertIn("a11y_...", server_src)
+
+    def test_phase4_fix_whisper_prompt_vosk_and_js_contracts(self):
+        import io
+        import wave
+        from backend import termux_bridge as tb
+
+        self.assertEqual(tb._WHISPER_PROMPT, "Kyros.")
+        start_sh = Path("/data/user/0/ai.antigem/files/home/start_kyros.sh")
+        if start_sh.exists():
+            sh_txt = start_sh.read_text(encoding="utf-8")
+            self.assertIn('--prompt "Kyros."', sh_txt)
+            self.assertIn("-bs 2 -bo 2", sh_txt)
+            self.assertNotIn("Commands: open app", sh_txt)
+
+        voice_js = (self.web_dir / "js" / "voice.js").read_text(encoding="utf-8")
+        self.assertIn("/api/voice/live/turn", voice_js)
+        self.assertIn("skipStt", voice_js)
+        self.assertIn("preroll", voice_js)
+        self.assertIn("silentGain.gain.value = 0", voice_js)
+        self.assertIn("src.connect(proc)", voice_js)
+        self.assertIn("proc.connect(silentGain)", voice_js)
+        self.assertIn("window.KyrosRefreshVoiceEngine", voice_js)
+        self.assertIn("BARGE_IN_STOP_BUDGET_MS = 180", voice_js)
+        self.assertNotIn("if (!res.ok && audioPayload)", voice_js)
+
+        more_js = (self.web_dir / "js" / "more.js").read_text(encoding="utf-8")
+        self.assertIn('value: "gemini_live"', more_js)
+        self.assertIn("Gemini Live (Real-time Audio · Local Fallback)", more_js)
+        html = (self.web_dir / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="liveTalkGeminiBtn"', html)
+
+        wav_buf = io.BytesIO()
+        with wave.open(wav_buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x00\x00" * 1600)
+        wav_bytes = wav_buf.getvalue()
+        vdir = self.root / "vosk-model-small-en-in-0.4"
+        vdir.mkdir()
+        with (
+            patch.object(
+                tb,
+                "transcribe_wav_whisper",
+                return_value={"ok": False, "text": "", "error": "garbled output"},
+            ),
+            patch.object(tb, "_find_vosk_model_dir", return_value=vdir),
+            patch.object(
+                tb,
+                "_transcribe_vosk_bounded",
+                return_value={"ok": True, "text": "hello kyros", "source": "vosk-en-in"},
+            ) as vmock,
+        ):
+            res = tb.transcribe_audio_blob(wav_bytes, mime_type="audio/wav")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["text"], "hello kyros")
+        self.assertEqual(res["source"], "vosk-en-in")
+        vmock.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
