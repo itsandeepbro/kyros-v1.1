@@ -96,6 +96,7 @@ TOOL_POLICY: Dict[str, Dict[str, Any]] = {
     "device_telemetry": {"category": "read", "requires_approval": False},
     "web_search": {"category": "read", "requires_approval": False, "max_arg_len": {"query": 400}},
     "artemis_open_app": {"category": "device", "requires_approval": False, "max_arg_len": {"app": 120, "package": 160}},
+    "artemis_open_multiple_apps": {"category": "device", "requires_approval": False},
     "artemis_in_app_query": {"category": "device", "requires_approval": True, "max_arg_len": {"app": 120, "query": 1000}},
     "artemis_installed_apps": {"category": "read", "requires_approval": False},
     "artemis_text_hierarchy": {"category": "read", "requires_approval": False, "max_arg_len": {"xml": 200000}},
@@ -345,7 +346,8 @@ class Guardian:
 
     def record_event(self, event: str, detail: str = "", status: str = "ok") -> None:
         try:
-            self.db.log_audit("guardian", event, detail[:120], status, redact_secrets(detail)[:400])
+            safe_detail = redact_secrets(detail)
+            self.db.log_audit("guardian", event, safe_detail[:120], status, safe_detail[:400])
         except Exception:
             pass
 

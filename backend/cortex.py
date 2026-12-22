@@ -186,7 +186,7 @@ class CortexEngine:
         tid = task_id or make_id("task")
         ts = now_iso()
         corr = correlation_id or make_id("corr")
-        placeholders = ",".join("?" for _ in range(21))
+        placeholders = ",".join("?" for _ in range(22))
         with self.db.connect() as conn:
             conn.execute(
                 f"""
@@ -194,7 +194,7 @@ class CortexEngine:
                     id, correlation_id, objective, trigger, owner, priority, path, state,
                     inputs_json, preconditions_json, allowed_tools_json, data_scope,
                     requires_approval, idempotency_key, timeout_sec, retry_limit, retry_count,
-                    cost_estimate_inr, verification_method, created_at, updated_at
+                    cost_estimate_inr, verification_method, conversation_id, created_at, updated_at
                 ) VALUES({placeholders})
                 """,
                 (
@@ -209,6 +209,7 @@ class CortexEngine:
                     json.dumps(inputs or {}, ensure_ascii=False, default=str),
                     json.dumps(preconditions or []),
                     json.dumps(allowed_tools or []),
+                    str(data_scope or "local")[:32],
                     1 if requires_approval else 0,
                     key[:200],
                     max(1, int(timeout_sec)),
@@ -216,6 +217,7 @@ class CortexEngine:
                     0,
                     float(cost_estimate_inr or 0.0),
                     str(verification_method or "")[:200],
+                    str(conversation_id or ""),
                     ts,
                     ts,
                 ),

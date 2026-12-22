@@ -36,17 +36,28 @@ from .automation import (
     list_installed_packages,
 )
 from .config import (
+    CENTRAL_CONFIG_DEFAULTS,
     RuntimeConfig,
     SecretStore,
     generate_pairing_code,
+    get_central_config,
     load_or_create_bridge_token,
     parse_workspace_roots,
     redact_secrets,
+    validate_central_config,
     validate_endpoint_url,
 )
+from .cortex import CortexEngine
 from .creations import creations_root, extract_and_save_creation, get_latest_creation_context
 from .creator_ops import CreatorOps, PIPELINE_STAGES, init_creator_schema
 from .database import KyrosDatabase
+from .guardian import (
+    TOOL_POLICY,
+    UNTRUSTED_DATA_POLICY,
+    Guardian,
+    validate_tool_call,
+    wrap_untrusted_data,
+)
 from .memory_graph import MemoryGraph
 from .predict import PlanPredictor
 from .mcp_client import mcp_sync_tools, validate_stdio_command
@@ -290,6 +301,9 @@ class KyrosHandler(BaseHTTPRequestHandler):
     db: KyrosDatabase
     creator_ops: CreatorOps
     predictor: PlanPredictor
+    memory_graph: MemoryGraph
+    guardian: Guardian
+    cortex: CortexEngine
     secret_store: SecretStore
     sessions: SessionManager
     started_at: float
@@ -990,6 +1004,80 @@ class KyrosHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             self._error(500, f"{type(exc).__name__}: {exc}")
 
+    # ---- Phase 2: Guardian + CORTEX execution wrappers ----
+    @staticmethod
+    def _tag_untrusted_result(tool_id: str, res: Dict[str, Any]) -> Dict[str, Any]:
+        out = res.get("output")
+        try:
+            content = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False, default=str)
+        except Exception:
+            content = str(out)
+        wrapped = wrap_untrusted_data(content[:30000], source=tool_id or "external", kind="tool_output")
+        res["untrusted_data"] = wrapped["text"]
+        res["injection_flags"] = wrapped["injection_flags"]
+        res["untrusted_source"] = wrapped["source"]
+        return res
+
+    def _guarded_invoke_tool(
+        self,
+        tool_id: str,
+        params: Dict[str, Any],
+        approval_id: Optional[str] = None,
+        conversation_id: str = "",
+    ) -> Dict[str, Any]:
+        clean_params = params if isinstance(params, dict) else {}
+        allowed, reason = validate_tool_call(tool_id, clean_params)
+        if not allowed:
+            self.guardian.record_event("tool_blocked", f"{tool_id}: {reason}", "denied")
+            return {"ok": False, "tool": tool_id, "error": reason, "blocked_by": "guardian"}
+
+        def _invoke(tid: str, p: Dict[str, Any]) -> Dict[str, Any]:
+            result = invoke_tool(tid, p, self.db, self.secret_store, self.roots, approval_id=approval_id)
+            if tid == "web_search" or str(tid).startswith("mcp:"):
+                result = self._tag_untrusted_result(tid, result)
+            return result
+
+        wrapped = self.cortex.run_fast_tool(
+            objective=f"Tool {tool_id}",
+            tool_id=tool_id,
+            params=clean_params,
+            invoke=_invoke,
+            trigger="tool",
+            conversation_id=conversation_id,
+        )
+        result = dict(wrapped.get("result") or {})
+        task = wrapped.get("task") or {}
+        if task.get("id"):
+            result["task_id"] = task["id"]
+            result["cortex_state"] = task.get("state", "")
+        if result.get("requires_approval"):
+            self.guardian.record_event("tool_approval_required", str(tool_id), "pending")
+        else:
+            self.guardian.record_event("tool_run", str(tool_id), "ok" if result.get("ok") else "error")
+        return result
+
+    def _record_chat_task(self, message: str, conversation_id: str = "", ok: bool = True, error: str = "", explicit_path: str = "") -> None:
+        try:
+            route = self.cortex.classify_path(message, explicit_path=explicit_path)
+            task = self.cortex.create_task(
+                objective=(message or "chat")[:200],
+                trigger="chat",
+                path=str(route.get("path") or "fast"),
+                conversation_id=conversation_id,
+                inputs={"source": "chat", "route": route},
+                verification_method="chat_stream_done",
+            )
+            tid = task["id"]
+            self.cortex.plan(tid, allowed_tools=route.get("suggested_tools") or [])
+            self.cortex.start(tid)
+            if ok:
+                self.cortex.verify(tid, method="chat_stream_done")
+                self.cortex.succeed(tid, result={"ok": True}, evidence=["stream_done"])
+            else:
+                self.cortex.fail(tid, error or "Chat stream failed")
+        except Exception:
+            pass
+
     # ---- API router ----
     def _route_api(self, method: str, path: str, query: Dict[str, List[str]], body: Dict[str, Any]) -> None:
         db = self.db
@@ -1053,8 +1141,17 @@ class KyrosHandler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "settings": db.get_all_settings()})
                 return
             if method in ("PUT", "PATCH"):
-                updated = db.update_settings(body)
-                self._json({"ok": True, "settings": updated})
+                central_patch = {k: v for k, v in body.items() if k in CENTRAL_CONFIG_DEFAULTS}
+                try:
+                    validated = validate_central_config(central_patch, base=get_central_config(db))
+                except ValueError as exc:
+                    self._error(400, str(exc))
+                    return
+                patch = dict(body)
+                for k in central_patch:
+                    patch[k] = validated[k]
+                updated = db.update_settings(patch)
+                self._json({"ok": True, "settings": updated, "central_config": get_central_config(db)})
                 return
 
         if path == "/api/secrets/status" and method == "GET":
@@ -1638,7 +1735,10 @@ class KyrosHandler(BaseHTTPRequestHandler):
             tool_id = str(body.get("tool_id") or "").strip()
             params = body.get("params") if isinstance(body.get("params"), dict) else {}
             approval_id = str(body.get("approval_id") or "") or None
-            result = invoke_tool(tool_id, params, db, self.secret_store, self.roots, approval_id=approval_id)
+            result = self._guarded_invoke_tool(tool_id, params, approval_id=approval_id)
+            if result.get("blocked_by") == "guardian":
+                self._error(403, str(result.get("error") or "Tool blocked by GUARDIAN."), blocked_by="guardian")
+                return
             status = 202 if result.get("requires_approval") else (200 if result.get("ok") else 400)
             self._json(result, status=status)
             return
@@ -1809,6 +1909,344 @@ class KyrosHandler(BaseHTTPRequestHandler):
 
         if path == "/api/audit" and method == "GET":
             self._json({"ok": True, "logs": db.list_audit_logs()})
+            return
+
+        # ---- CORTEX / MEMORY / GUARDIAN (Phase 2) ----
+        if path == "/api/cortex/tasks":
+            if method == "GET":
+                state = str((query.get("state") or [""])[0]).strip().upper()
+                path_q = str((query.get("path") or [""])[0]).strip().lower()
+                include_terminal = str((query.get("include_terminal") or ["1"])[0]).lower() not in ("0", "false", "no")
+                try:
+                    limit = int((query.get("limit") or ["50"])[0] or 50)
+                except ValueError:
+                    limit = 50
+                tasks = self.cortex.list_tasks(state=state, path=path_q, limit=limit, include_terminal=include_terminal)
+                self._json({"ok": True, "tasks": tasks, "summary": self.cortex.summary()})
+                return
+            if method == "POST":
+                objective = str(body.get("objective") or body.get("title") or body.get("message") or "").strip()
+                if not objective:
+                    self._error(400, "objective is required")
+                    return
+                req_path = str(body.get("path") or "").strip().lower()
+                if req_path not in ("fast", "deep"):
+                    req_path = self.cortex.classify_path(objective)["path"]
+                try:
+                    task = self.cortex.create_task(
+                        objective=objective,
+                        trigger=str(body.get("trigger") or "api"),
+                        path=req_path,
+                        priority=str(body.get("priority") or "normal"),
+                        idempotency_key=str(body.get("idempotency_key") or ""),
+                        inputs=body.get("inputs") if isinstance(body.get("inputs"), dict) else {},
+                        preconditions=body.get("preconditions") if isinstance(body.get("preconditions"), list) else [],
+                        allowed_tools=body.get("allowed_tools") if isinstance(body.get("allowed_tools"), list) else None,
+                        data_scope=str(body.get("data_scope") or "local"),
+                        requires_approval=bool(body.get("requires_approval")),
+                        timeout_sec=int(body.get("timeout_sec") or 60),
+                        retry_limit=int(body.get("retry_limit") if body.get("retry_limit") is not None else 1),
+                        cost_estimate_inr=float(body.get("cost_estimate_inr") or 0.0),
+                        verification_method=str(body.get("verification_method") or ""),
+                        conversation_id=str(body.get("conversation_id") or ""),
+                    )
+                except (ValueError, TypeError) as exc:
+                    self._error(400, str(exc))
+                    return
+                dedup = bool(task.get("_deduplicated"))
+                task = dict(task)
+                task.pop("_deduplicated", None)
+                self._json({"ok": True, "task": task, "deduplicated": dedup}, status=200 if dedup else 201)
+                return
+
+        m_ct = re.fullmatch(r"/api/cortex/tasks/([^/]+)", path)
+        if m_ct:
+            tid = urllib.parse.unquote(m_ct.group(1))
+            if method == "GET":
+                task = self.cortex.get_task(tid)
+                if not task:
+                    self._error(404, "Cortex task not found.")
+                    return
+                self._json({"ok": True, "task": task, "events": self.cortex.get_task_events(tid)})
+                return
+            if method in ("PATCH", "POST"):
+                action = str(body.get("action") or "").strip().lower()
+                try:
+                    if action == "plan":
+                        task = self.cortex.plan(tid, allowed_tools=body.get("allowed_tools"), reason=str(body.get("reason") or ""))
+                    elif action in ("start", "run"):
+                        task = self.cortex.start(tid, reason=str(body.get("reason") or ""))
+                    elif action == "verify":
+                        task = self.cortex.verify(tid, method=str(body.get("method") or body.get("verification_method") or ""), evidence=body.get("evidence") if isinstance(body.get("evidence"), list) else None)
+                    elif action == "succeed":
+                        task = self.cortex.succeed(tid, result=body.get("result") if isinstance(body.get("result"), dict) else {}, evidence=body.get("evidence") if isinstance(body.get("evidence"), list) else None)
+                    elif action == "fail":
+                        task = self.cortex.fail(tid, str(body.get("error") or body.get("reason") or "failed"), recovery=str(body.get("recovery") or ""), next_steps=str(body.get("next_steps") or ""))
+                    elif action == "block":
+                        task = self.cortex.block(tid, str(body.get("reason") or body.get("error") or "blocked"), next_steps=str(body.get("next_steps") or ""))
+                    elif action == "cancel":
+                        task = self.cortex.cancel(tid, reason=str(body.get("reason") or "owner_cancel"))
+                    elif action == "await_approval":
+                        task = self.cortex.await_approval(tid, approval_id=str(body.get("approval_id") or ""), reason=str(body.get("reason") or ""))
+                    elif action == "retry":
+                        if not self.cortex.can_retry(tid):
+                            raise ValueError("Task cannot be retried (not FAILED/BLOCKED or retry limit reached).")
+                        self.cortex.record_retry(tid)
+                        task = self.cortex.queue(tid, reason="retry")
+                    elif str(body.get("state") or "").strip():
+                        task = self.cortex.transition(tid, str(body["state"]).strip().upper(), reason=str(body.get("reason") or ""))
+                    else:
+                        raise ValueError("Provide an action or target state.")
+                except KeyError as exc:
+                    self._error(404, str(exc))
+                    return
+                except ValueError as exc:
+                    self._error(400, str(exc))
+                    return
+                self._json({"ok": True, "task": task})
+                return
+
+        if path == "/api/cortex/events" and method == "GET":
+            task_id = str((query.get("task_id") or [""])[0]).strip()
+            try:
+                limit = max(1, min(500, int((query.get("limit") or ["100"])[0] or 100)))
+            except ValueError:
+                limit = 100
+            with db.connect() as conn:
+                if task_id:
+                    rows = conn.execute("SELECT * FROM cortex_events WHERE task_id = ? ORDER BY id DESC LIMIT ?", (task_id, limit)).fetchall()
+                else:
+                    rows = conn.execute("SELECT * FROM cortex_events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            events = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["payload"] = json.loads(d.pop("payload_json") or "{}")
+                except ValueError:
+                    d["payload"] = {}
+                events.append(d)
+            self._json({"ok": True, "events": events})
+            return
+
+        if path == "/api/memory/entities":
+            if method == "GET":
+                try:
+                    limit = int((query.get("limit") or ["100"])[0] or 100)
+                except ValueError:
+                    limit = 100
+                entities = self.memory_graph.list_entities(
+                    entity_type=str((query.get("entity_type") or [""])[0]),
+                    include_deleted=str((query.get("include_deleted") or ["0"])[0]).lower() in ("1", "true", "yes"),
+                    include_superseded=str((query.get("include_superseded") or ["0"])[0]).lower() in ("1", "true", "yes"),
+                    confirmation_status=str((query.get("confirmation_status") or [""])[0]),
+                    limit=limit,
+                )
+                self._json({"ok": True, "entities": entities})
+                return
+            if method == "POST":
+                try:
+                    ent = self.memory_graph.upsert_entity(
+                        entity_type=str(body.get("entity_type") or "other"),
+                        name=str(body.get("name") or ""),
+                        attributes=body.get("attributes") if isinstance(body.get("attributes"), dict) else {},
+                        entity_id=str(body.get("id") or body.get("entity_id") or ""),
+                        source=str(body.get("source") or "owner"),
+                        timezone=str(body.get("timezone") or "Asia/Kolkata"),
+                        confidence=body.get("confidence", 1.0),
+                        confirmation_status=str(body.get("confirmation_status") or "confirmed"),
+                        supersedes_id=str(body.get("supersedes_id") or ""),
+                    )
+                except (ValueError, TypeError) as exc:
+                    self._error(400, str(exc))
+                    return
+                self._json({"ok": True, "entity": ent}, status=201)
+                return
+
+        m_mem_ent = re.fullmatch(r"/api/memory/entities/([^/]+)", path)
+        if m_mem_ent:
+            eid = urllib.parse.unquote(m_mem_ent.group(1))
+            if method == "GET":
+                ent = self.memory_graph.get_entity(eid, include_deleted=str((query.get("include_deleted") or ["0"])[0]).lower() in ("1", "true", "yes"))
+                if not ent:
+                    self._error(404, "Memory entity not found.")
+                    return
+                self._json({"ok": True, "entity": ent, "corrections": self.memory_graph.list_corrections(target_id=eid)})
+                return
+            if method in ("PATCH", "PUT"):
+                patch = {k: body[k] for k in ("entity_type", "name", "attributes", "source", "timezone", "confidence", "confirmation_status", "supersedes_id") if k in body}
+                if not patch:
+                    self._error(400, "No updatable entity fields provided.")
+                    return
+                ent = self.memory_graph.update_entity(eid, patch, reason=str(body.get("reason") or "updated"), source=str(body.get("source") or "owner"))
+                if not ent:
+                    self._error(404, "Memory entity not found.")
+                    return
+                self._json({"ok": True, "entity": ent, "corrections": self.memory_graph.list_corrections(target_id=eid)})
+                return
+            if method == "DELETE":
+                if not self.memory_graph.delete_entity(eid):
+                    self._error(404, "Memory entity not found.")
+                    return
+                self._json({"ok": True, "deleted": True})
+                return
+
+        if path == "/api/memory/links":
+            if method == "GET":
+                try:
+                    limit = int((query.get("limit") or ["200"])[0] or 200)
+                except ValueError:
+                    limit = 200
+                links = self.memory_graph.list_links(
+                    entity_id=str((query.get("entity_id") or [""])[0]),
+                    relation=str((query.get("relation") or [""])[0]),
+                    limit=limit,
+                )
+                self._json({"ok": True, "links": links})
+                return
+            if method == "POST":
+                try:
+                    link = self.memory_graph.link_entities(
+                        str(body.get("from_id") or body.get("from") or ""),
+                        str(body.get("to_id") or body.get("to") or ""),
+                        str(body.get("relation") or "related_to"),
+                        attributes=body.get("attributes") if isinstance(body.get("attributes"), dict) else {},
+                        source=str(body.get("source") or "owner"),
+                        confidence=body.get("confidence", 1.0),
+                        confirmation_status=str(body.get("confirmation_status") or "confirmed"),
+                    )
+                except (ValueError, TypeError) as exc:
+                    self._error(400, str(exc))
+                    return
+                self._json({"ok": True, "link": link}, status=201)
+                return
+
+        m_mem_link = re.fullmatch(r"/api/memory/links/([^/]+)", path)
+        if m_mem_link and method == "DELETE":
+            if not self.memory_graph.unlink(urllib.parse.unquote(m_mem_link.group(1))):
+                self._error(404, "Memory link not found.")
+                return
+            self._json({"ok": True, "deleted": True})
+            return
+
+        if path == "/api/memory/commitments":
+            if method == "GET":
+                try:
+                    limit = int((query.get("limit") or ["200"])[0] or 200)
+                except ValueError:
+                    limit = 200
+                commitments = self.memory_graph.list_commitments(
+                    kind=str((query.get("kind") or [""])[0]),
+                    status=str((query.get("status") or [""])[0]),
+                    payment_status=str((query.get("payment_status") or [""])[0]),
+                    include_superseded=str((query.get("include_superseded") or ["0"])[0]).lower() in ("1", "true", "yes"),
+                    limit=limit,
+                )
+                self._json({"ok": True, "commitments": commitments})
+                return
+            if method == "POST":
+                try:
+                    cmt = self.memory_graph.add_commitment(
+                        title=str(body.get("title") or ""),
+                        kind=str(body.get("kind") or "commitment"),
+                        status=str(body.get("status") or "open"),
+                        amount_inr=float(body.get("amount_inr") or 0.0),
+                        payment_status=str(body.get("payment_status") or "none"),
+                        due_date=str(body.get("due_date") or ""),
+                        entity_id=str(body.get("entity_id") or ""),
+                        evidence_note=str(body.get("evidence_note") or ""),
+                        source=str(body.get("source") or "owner"),
+                        confirmation_status=str(body.get("confirmation_status") or "confirmed"),
+                        supersedes_id=str(body.get("supersedes_id") or ""),
+                        commitment_id=str(body.get("id") or body.get("commitment_id") or ""),
+                    )
+                except (ValueError, TypeError) as exc:
+                    self._error(400, str(exc))
+                    return
+                self._json({"ok": True, "commitment": cmt}, status=201)
+                return
+
+        m_mem_cmt = re.fullmatch(r"/api/memory/commitments/([^/]+)", path)
+        if m_mem_cmt:
+            cid = urllib.parse.unquote(m_mem_cmt.group(1))
+            if method == "GET":
+                cmt = self.memory_graph.get_commitment(cid)
+                if not cmt:
+                    self._error(404, "Memory commitment not found.")
+                    return
+                self._json({"ok": True, "commitment": cmt, "corrections": self.memory_graph.list_corrections(target_id=cid)})
+                return
+            if method in ("PATCH", "PUT"):
+                patch = {k: body[k] for k in ("title", "kind", "status", "amount_inr", "payment_status", "due_date", "entity_id", "evidence_note", "source", "confirmation_status", "supersedes_id") if k in body}
+                if not patch:
+                    self._error(400, "No updatable commitment fields provided.")
+                    return
+                cmt = self.memory_graph.update_commitment(cid, patch, reason=str(body.get("reason") or "updated"), source=str(body.get("source") or "owner"))
+                if not cmt:
+                    self._error(404, "Memory commitment not found.")
+                    return
+                self._json({"ok": True, "commitment": cmt})
+                return
+            if method == "DELETE":
+                if not self.memory_graph.delete_commitment(cid):
+                    self._error(404, "Memory commitment not found.")
+                    return
+                self._json({"ok": True, "deleted": True})
+                return
+
+        if path == "/api/memory/search":
+            q_text = str((query.get("q") or query.get("query") or [""])[0]) if method == "GET" else str(body.get("query") or body.get("q") or "")
+            raw_kinds = (query.get("kinds") or [""])[0] if method == "GET" else body.get("kinds")
+            if isinstance(raw_kinds, str):
+                kinds_list = [k.strip() for k in raw_kinds.split(",") if k.strip()]
+            elif isinstance(raw_kinds, list):
+                kinds_list = [str(k).strip() for k in raw_kinds if str(k).strip()]
+            else:
+                kinds_list = []
+            try:
+                limit = int((query.get("limit") or ["20"])[0] or 20) if method == "GET" else int(body.get("limit") or 20)
+            except (TypeError, ValueError):
+                limit = 20
+            res = self.memory_graph.search(
+                q_text,
+                limit=limit,
+                kinds=kinds_list or None,
+                only_confirmed=(str((query.get("only_confirmed") or ["0"])[0]).lower() in ("1", "true", "yes")) if method == "GET" else bool(body.get("only_confirmed")),
+                include_superseded=(str((query.get("include_superseded") or ["0"])[0]).lower() in ("1", "true", "yes")) if method == "GET" else bool(body.get("include_superseded")),
+            )
+            self._json(res)
+            return
+
+        if path == "/api/memory/export" and method == "GET":
+            self._json({"ok": True, "export": self.memory_graph.export_json()})
+            return
+
+        if path == "/api/memory/import" and method == "POST":
+            payload = body.get("data") or body.get("memory") or body.get("export") or body
+            if not isinstance(payload, dict):
+                self._error(400, "Memory import payload must be a JSON object.")
+                return
+            res = self.memory_graph.import_json(payload)
+            self._json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/guardian/status" and method == "GET":
+            status_info = Guardian.status()
+            self._json({"ok": True, "status": status_info, **status_info, "quota": self.guardian.quota_status()})
+            return
+
+        if path == "/api/guardian/quota" and method == "GET":
+            self._json({"ok": True, "quota": self.guardian.quota_status()})
+            return
+
+        if path == "/api/guardian/policies" and method == "GET":
+            status_info = Guardian.status()
+            self._json({
+                "ok": True,
+                "untrusted_data_policy": UNTRUSTED_DATA_POLICY,
+                "tool_policy": TOOL_POLICY,
+                "spending_limit_inr": self.guardian.spending_limit_inr(),
+                **status_info,
+            })
             return
 
         # ---- Creator pipeline / sponsors / concepts / media (Phase 3) ----
@@ -2128,7 +2566,13 @@ class KyrosHandler(BaseHTTPRequestHandler):
                 self._sse_emit("done", {"conversation_id": conv_id, "text": cmd["message"], "model": "safety-policy", "sources": []})
                 return
 
-            tool_res = invoke_tool(cmd["tool_id"], cmd["params"], self.db, self.secret_store, self.roots)
+            tool_res = self._guarded_invoke_tool(cmd["tool_id"], cmd["params"], conversation_id=conv_id)
+            if tool_res.get("blocked_by") == "guardian":
+                blocked_msg = str(tool_res.get("error") or "Tool blocked by GUARDIAN.")
+                self.db.add_message(conv_id, "assistant", blocked_msg, model_used="guardian-policy")
+                self._sse_emit("delta", {"text": blocked_msg})
+                self._sse_emit("done", {"conversation_id": conv_id, "text": blocked_msg, "model": "guardian-policy", "sources": []})
+                return
             if tool_res.get("requires_approval"):
                 appr = tool_res["approval"]
                 note = f"Approval required before executing `{appr['action']}`: {appr['consequence']}"
@@ -2181,7 +2625,7 @@ class KyrosHandler(BaseHTTPRequestHandler):
 
         # 1c. Swarm multi-agent team execution when active_agent == "swarm"
         if agent_id == "swarm" and not is_research_cmd:
-            swarm_res = invoke_tool("multi_agent_work", {"goal": message}, self.db, self.secret_store, self.roots)
+            swarm_res = self._guarded_invoke_tool("multi_agent_work", {"goal": message}, conversation_id=conv_id)
             if swarm_res.get("ok"):
                 summary_text = _format_tool_reply("multi_agent_work", swarm_res)
                 self.db.add_message(conv_id, "assistant", summary_text, model_used="agent:swarm", meta={"tool_result": swarm_res})
@@ -2283,9 +2727,15 @@ class KyrosHandler(BaseHTTPRequestHandler):
             target_model: str,
             fallback_from: str = "",
         ) -> Tuple[bool, Optional[str]]:
-            is_lfm_target = str(target_prov.get("id") or "") == "local-lfm"
+            target_id = str(target_prov.get("id") or "")
+            quota_ok, quota_reason = self.guardian.check_provider_allowed(target_id)
+            if not quota_ok:
+                self.guardian.record_event("provider_blocked", f"{target_id}: {quota_reason}", "paused")
+                return False, f"{target_prov.get('name') or target_id} paused: {quota_reason}"
+            is_lfm_target = target_id == "local-lfm"
             chosen_sys = lfm_system_instruction if is_lfm_target else cloud_system_instruction
             chosen_msgs = (history[-6:] + [{"role": "user", "content": message}]) if is_lfm_target else turn_messages
+            prompt_chars = sum(len(str(m.get("content") or "")) for m in chosen_msgs) + len(str(chosen_sys or ""))
             stream = stream_provider_chat(
                 provider=target_prov,
                 api_key=target_key,
@@ -2298,6 +2748,7 @@ class KyrosHandler(BaseHTTPRequestHandler):
                 search_api_key=self.secret_store.get_key("search_api_key"),
             )
             emitted_any = False
+            recorded = False
             for ev in stream:
                 etype = ev.get("type")
                 if etype == "delta":
@@ -2306,6 +2757,8 @@ class KyrosHandler(BaseHTTPRequestHandler):
                 elif etype == "sources":
                     self._sse_emit("sources", ev)
                 elif etype == "error":
+                    self.guardian.record_provider_call(target_id, target_model, prompt_chars=prompt_chars, response_chars=0, ok=False)
+                    recorded = True
                     return emitted_any, str(ev["error"])
                 elif etype == "done":
                     final_txt = ev["text"]
@@ -2325,6 +2778,14 @@ class KyrosHandler(BaseHTTPRequestHandler):
                         tool_out = {"output": {"open_url": saved_app["url"], "full_url": full_app_url, "app": saved_app["filename"]}}
                         meta_out["tool_result"] = tool_out
                         self._sse_emit("tool", {"tool": "creation_runner", "result": tool_out})
+                    self.guardian.record_provider_call(
+                        target_id,
+                        target_model,
+                        prompt_chars=prompt_chars,
+                        response_chars=len(final_txt),
+                        ok=True,
+                    )
+                    recorded = True
                     self.db.add_message(conv_id, "assistant", final_txt, model_used=ev.get("model") or target_model, meta=meta_out)
                     self._sse_emit(
                         "done",
@@ -2338,6 +2799,14 @@ class KyrosHandler(BaseHTTPRequestHandler):
                         },
                     )
                     return True, None
+            if not recorded:
+                self.guardian.record_provider_call(
+                    target_id,
+                    target_model,
+                    prompt_chars=prompt_chars,
+                    response_chars=0,
+                    ok=bool(emitted_any),
+                )
             return emitted_any, (None if emitted_any else "Provider ended without returning a response.")
 
         done_ok, err_msg = _consume_provider_stream(prov_obj, prov_key, model_id)
@@ -2351,8 +2820,13 @@ class KyrosHandler(BaseHTTPRequestHandler):
                     fallback_from=f"{prov_obj['name']} ({model_id})",
                 )
                 if lfm_done and not lfm_err:
+                    self._record_chat_task(message, conv_id, ok=True)
                     return
+        if done_ok and not err_msg:
+            self._record_chat_task(message, conv_id, ok=True)
+            return
         if err_msg:
+            self._record_chat_task(message, conv_id, ok=False, error=err_msg)
             self.db.add_message(conv_id, "assistant", err_msg, model_used="error", meta={"error": True})
             self._sse_emit("error", {"conversation_id": conv_id, "error": err_msg})
             return
@@ -2559,6 +3033,8 @@ def build_server(
     ensure_default_study_seed(db)
     init_creator_schema(db)
     memory_graph = MemoryGraph(db)
+    guardian = Guardian(db)
+    cortex = CortexEngine(db, guardian=guardian)
     creator_ops = CreatorOps(db, memory_graph, workspace_root=config.data_dir / "creator_workspace")
     predictor = PlanPredictor(db)
     secret_store = SecretStore(config.data_dir / "secrets.json")
@@ -2574,6 +3050,9 @@ def build_server(
     BoundHandler.db = db
     BoundHandler.creator_ops = creator_ops
     BoundHandler.predictor = predictor
+    BoundHandler.memory_graph = memory_graph
+    BoundHandler.guardian = guardian
+    BoundHandler.cortex = cortex
     BoundHandler.secret_store = secret_store
     BoundHandler.sessions = sessions
     BoundHandler.started_at = time.time()
@@ -2591,6 +3070,8 @@ def build_server(
         "creator_ops": creator_ops,
         "predictor": predictor,
         "memory_graph": memory_graph,
+        "guardian": guardian,
+        "cortex": cortex,
         "secret_store": secret_store,
         "pairing_code": code,
         "bridge_token": bridge_token,
