@@ -2200,5 +2200,380 @@ class KyrosV1Tests(unittest.TestCase):
         self.assertEqual(st, 400)
 
 
+    # ------------------------------------------------------------------
+    # Phase 4: Voice + Presence (AT-02 / AT-05)
+    # ------------------------------------------------------------------
+    def test_phase4_at02_hands_free_turn_cancel_and_unavailable_fallback(self):
+        import base64
+        from backend.live_voice import LiveVoiceBridge, probe_gemini_live
+
+        auth = self._pair_cookie()
+
+        # 1. Hands-free turn: /api/hud/ask voice + tts speaks through Piper, records telemetry
+        spoken = []
+
+        def fake_speak(text, wav_path=None, dedupe_window=3.0):
+            spoken.append(text)
+            return True
+
+        with (
+            patch("backend.server._call_needle_router", return_value={}),
+            patch("backend.providers.stream_openai_compat_chat", side_effect=lambda *a, **k: iter([
+                {"type": "delta", "text": "Hands free systems ready, sir."},
+                {"type": "done", "text": "Hands free systems ready, sir.", "model": "lfm2.5-230m"},
+            ])),
+            patch("backend.server._speak_piper_server", side_effect=fake_speak),
+        ):
+            st, _, raw = self._req(
+                "/api/hud/ask",
+                "POST",
+                {"message": "status report", "source": "voice", "tts": True},
+            )
+        self.assertEqual(st, 200)
+        turn = json.loads(raw)
+        self.assertTrue(turn["ok"])
+        self.assertIn("Hands free systems ready", turn["kyros"])
+        self.assertFalse(turn.get("tts_deferred", False))
+        self.assertEqual(len(spoken), 1)
+
+        # 2. Cancel: /api/tts/stop invokes local playback stop without error
+        with patch("backend.server.stop_audio_playback", return_value=None) as stop_mock:
+            st, _, raw = self._req("/api/tts/stop", "POST", {}, headers=auth)
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(raw)["ok"])
+        stop_mock.assert_called_once()
+
+        # 3. Cancel during speaking: barge-in stop call while HUD turn is active
+        st, _, raw = self._req("/api/tts/stop", "POST", {"reason": "barge_in"}, headers=auth)
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(raw)["ok"])
+
+        # 4. Unavailable Piper target falls back to browser / explicit 400 for /api/voice/tts
+        with patch("backend.server.synthesize_piper_tts", return_value={"ok": False, "error": "piper unavailable"}):
+            st, _, raw = self._req("/api/tts", "POST", {"text": "Fallback check.", "client_online": False}, headers=auth)
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(raw)["fallback"], "browser")
+            st, _, raw = self._req("/api/voice/tts", "POST", {"text": "Fallback check."}, headers=auth)
+            self.assertEqual(st, 400)
+            self.assertIn("unavailable", json.loads(raw)["error"].lower())
+
+        # 5. Unavailable Gemini Live target degrades cleanly to whisper-server + Piper
+        bridge = self.ctx["live_voice"]
+        res = bridge.start("hello kyros")
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["fallback"]["degraded"])
+        self.assertEqual(res["fallback"]["stt"]["engine"], "whisper-server")
+        self.assertIn("8086", res["fallback"]["stt"]["url"])
+        self.assertEqual(res["fallback"]["tts"]["engine"], "piper")
+
+        # 6. Probe with no key fails bounded + read-only (no network)
+        no_key = probe_gemini_live("", models=("gemini-2.5-flash-native-audio-latest",), timeout=0.2)
+        self.assertFalse(no_key["ok"])
+        self.assertFalse(no_key["configured"])
+        self.assertIn("not configured", no_key["error"].lower())
+
+    def test_phase4_at05_dictionary_piper_guard_live_probe_barge_and_metrics(self):
+        import base64
+        import time
+        from backend import live_voice as lv
+        from backend import termux_bridge as tb
+        from backend.live_voice import LiveSession, LiveVoiceBridge, LiveUnavailable
+
+        auth = self._pair_cookie()
+
+        # 1. Phase 4 routes require authentication
+        for path in ("/api/voice/dictionary", "/api/voice/guard", "/api/voice/metrics", "/api/voice/live/status"):
+            st, _, _ = self._req(path)
+            self.assertEqual(st, 401, path)
+
+        # 2. Pronunciation dictionary CRUD + preview + validation
+        st, _, raw = self._req("/api/voice/dictionary", headers=auth)
+        self.assertEqual(st, 200)
+        listing = json.loads(raw)
+        self.assertTrue(listing["ok"])
+        self.assertGreaterEqual(listing["count"], 20)
+        self.assertTrue(any(e["term"] == "KYROS" for e in listing["entries"]))
+
+        st, _, raw = self._req(
+            "/api/voice/dictionary",
+            "POST",
+            {
+                "term": "Kubernetes",
+                "replacement": "koober net eez",
+                "category": "technical",
+                "language": "en",
+                "case_sensitive": False,
+            },
+            headers=auth,
+        )
+        self.assertEqual(st, 201)
+        created = json.loads(raw)["entry"]
+        eid = created["id"]
+        self.assertEqual(created["term"], "Kubernetes")
+
+        st, _, raw = self._req(
+            "/api/voice/dictionary/preview",
+            "POST",
+            {"text": "Deploy Kubernetes on KYROS with क्या हाल है भाई and JSON API."},
+            headers=auth,
+        )
+        self.assertEqual(st, 200)
+        prev = json.loads(raw)
+        self.assertIn("koober net eez", prev["normalized"])
+        self.assertIn("KYE ross", prev["normalized"])
+        self.assertIn("kyaa haal hai bhaai", prev["normalized"])
+        self.assertIn("jay son", prev["normalized"])
+        self.assertIn("A P I", prev["normalized"])
+        self.assertIn("Kubernetes", prev["applied"])
+
+        st, _, raw = self._req(
+            f"/api/voice/dictionary/{eid}",
+            "PATCH",
+            {"replacement": "koo ber net eez", "enabled": False},
+            headers=auth,
+        )
+        self.assertEqual(st, 200)
+        patched = json.loads(raw)["entry"]
+        self.assertEqual(patched["replacement"], "koo ber net eez")
+        self.assertFalse(patched["enabled"])
+
+        # Disabled entry no longer applies
+        norm = tb.normalize_tts_text("Deploy Kubernetes now")
+        self.assertNotIn("koo ber net eez", norm)
+
+        st, _, raw = self._req(f"/api/voice/dictionary/{eid}", "DELETE", headers=auth)
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(raw)["deleted"])
+        st, _, _ = self._req(f"/api/voice/dictionary/{eid}", headers=auth)
+        self.assertEqual(st, 404)
+
+        st, _, _ = self._req("/api/voice/dictionary", "POST", {"replacement": "x"}, headers=auth)
+        self.assertEqual(st, 400)
+
+        # 3. Piper single-call synth -> normalized text + cache warm path (no cold model reload)
+        tb.clear_piper_cache()
+        fake_wav = b"RIFF" + b"\x00" * 64
+        captured = []
+
+        def fake_submit(clean, jarvis_fx):
+            captured.append((clean, jarvis_fx))
+            key = tb._piper_cache_key(clean, jarvis_fx, "en_GB-alan-medium")
+            cached = tb._piper_cache_get(key)
+            if cached is not None:
+                return {"ok": True, "voice": "en_GB-alan-medium", "wav_bytes": cached, "cached": True, "synthesis_ms": 0.1}
+            tb._piper_cache_put(key, fake_wav)
+            return {"ok": True, "voice": "en_GB-alan-medium", "wav_bytes": fake_wav, "cached": False, "synthesis_ms": 5.0}
+
+        out_wav = self.root / "piper_out.wav"
+        with patch.object(tb._PIPER_WORKER, "submit", side_effect=fake_submit):
+            r_cold = tb.synthesize_piper_wav("Hello KYROS, kya haal hai?", out_wav, jarvis_fx=True)
+            self.assertTrue(r_cold["ok"])
+            self.assertFalse(r_cold["cached"])
+            self.assertIn("KYE ross", captured[0][0])
+            self.assertIn("kyaa haal hai", captured[0][0])
+            self.assertEqual(out_wav.read_bytes(), fake_wav)
+
+            t0 = time.monotonic()
+            r_warm = tb.synthesize_piper_wav("Hello KYROS, kya haal hai?", out_wav, jarvis_fx=True)
+            warm_ms = (time.monotonic() - t0) * 1000.0
+        self.assertTrue(r_warm["ok"])
+        self.assertTrue(r_warm["cached"])
+        self.assertLess(warm_ms, 500.0)
+        self.assertEqual(len(captured), 2)
+        self.assertEqual(captured[0][0], captured[1][0])
+        stats = tb.piper_cache_stats()
+        self.assertGreaterEqual(stats["hits_memory"] + stats["hits_disk"], 1)
+        self.assertGreaterEqual(stats["entries_memory"], 1)
+
+        with patch.object(tb._PIPER_WORKER, "submit", side_effect=fake_submit):
+            r_b64 = tb.synthesize_piper_tts("Good evening, sir.", jarvis_fx=False)
+        self.assertTrue(r_b64["ok"])
+        self.assertEqual(base64.b64decode(r_b64["audio_base64"]), fake_wav)
+
+        # 4. Presence guard mutes TTS + HUD speech during call, recording, DND, gaming
+        synth_calls = []
+        with patch("backend.server.synthesize_piper_tts", side_effect=lambda *a, **k: synth_calls.append(a) or {"ok": True, "engine": "piper", "audio_base64": "UklGRg==", "mime_type": "audio/wav"}):
+            for field in ("call_active", "mic_recording", "dnd", "fullscreen_gaming", "gaming"):
+                st, _, raw = self._req("/api/voice/guard", "POST", {field: True, "source": "test"}, headers=auth)
+                self.assertEqual(st, 200)
+                g = json.loads(raw)
+                self.assertFalse(g["should_speak"])
+                self.assertTrue(g["active_reasons"])
+                self.assertEqual(g["decision"]["action"], "defer")
+
+                st, _, raw = self._req("/api/voice/tts", "POST", {"text": "Should stay silent."}, headers=auth)
+                self.assertEqual(st, 200)
+                self.assertEqual(json.loads(raw)["engine"], "guard-defer")
+
+                st, _, raw = self._req("/api/tts", "POST", {"text": "Should stay silent."}, headers=auth)
+                self.assertEqual(st, 200)
+                d = json.loads(raw)
+                self.assertTrue(d["silent"])
+                self.assertEqual(d["engine"], "guard-defer")
+
+                # Reset just this field (aliases map to same canonical guard field)
+                reset_field = "mic_recording" if field == "recording" else ("fullscreen_gaming" if field == "gaming" else field)
+                st, _, raw = self._req("/api/voice/guard", "POST", {reset_field: False}, headers=auth)
+                self.assertEqual(st, 200)
+                self.assertTrue(json.loads(raw)["should_speak"])
+        self.assertEqual(synth_calls, [])
+
+        with (
+            patch("backend.server._call_needle_router", return_value={}),
+            patch("backend.providers.stream_openai_compat_chat", side_effect=lambda *a, **k: iter([
+                {"type": "done", "text": "Muted reply body.", "model": "lfm2.5-230m"},
+            ])),
+            patch("backend.server._speak_piper_server") as speak_mock,
+        ):
+            self._req("/api/voice/guard", "POST", {"dnd": True}, headers=auth)
+            st, _, raw = self._req("/api/hud/ask", "POST", {"message": "muted hud check", "source": "voice", "tts": True})
+            self.assertEqual(st, 200)
+            hud = json.loads(raw)
+            self.assertTrue(hud.get("tts_deferred"))
+            self.assertTrue(hud.get("tts_silent"))
+            self.assertEqual(speak_mock.call_count, 0)
+        self._req("/api/voice/guard", "POST", {"dnd": False}, headers=auth)
+
+        # Native Android guard bridge works with X-Kyros-Native header
+        st, _, raw = self._req(
+            "/api/voice/guard",
+            "POST",
+            {"call_active": True, "source": "android"},
+            headers={"X-Kyros-Native": "1"},
+        )
+        self.assertEqual(st, 200)
+        self.assertFalse(json.loads(raw)["should_speak"])
+        self._req("/api/voice/guard", "POST", {"call_active": False}, headers={"X-Kyros-Native": "1"})
+
+        # 5. Web client has 100-200ms barge-in stop + guard/telemetry hooks
+        js = (self.web_dir / "js" / "voice.js").read_text(encoding="utf-8")
+        self.assertIn("BARGE_IN_STOP_BUDGET_MS = 180", js)
+        self.assertIn("export function bargeInStop", js)
+        self.assertIn("/api/tts/stop", js)
+        self.assertIn("/api/voice/guard", js)
+        self.assertIn("/api/voice/metrics", js)
+        self.assertIn("window.KyrosBargeIn", js)
+
+        # 6. Gemini Live probe/degrade fallback + session auto-close/barge-in
+        probe_res = lv.probe_gemini_live("AIzaFakeKeyNotSent", models=("gemini-2.5-flash-native-audio-latest", "gemini-3.1-flash-live-preview"), timeout=0.05, connect_timeout=0.05)
+        self.assertIn("ok", probe_res)
+        self.assertIn("free_tier", probe_res)
+        self.assertNotIn("AIzaFakeKeyNotSent", json.dumps(probe_res))
+
+        with patch.object(lv, "_probe_one_model", side_effect=[
+            {"model": "gemini-2.5-flash-native-audio-latest", "ok": False, "latency_ms": 12.0, "http_status": 429, "error": "quota", "quota_exhausted": True, "setup_complete": False},
+        ]):
+            p_fail = lv.probe_gemini_live("fake-key", timeout=0.1)
+        self.assertFalse(p_fail["ok"])
+        self.assertEqual(p_fail["free_tier"], "quota_or_rate_limited")
+
+        # Throttled GUARDIAN -> fallback
+        class FakeGuardian:
+            def __init__(self, allowed):
+                self.allowed = allowed
+
+            def check_provider_allowed(self, provider_id):
+                return self.allowed, "quota exhausted" if not self.allowed else "ok"
+
+        class FakeSecrets:
+            def __init__(self, key):
+                self.key = key
+
+            def get_key(self, name):
+                return self.key if name == "gemini_api_key" else ""
+
+        throttled = LiveVoiceBridge(guardian=FakeGuardian(False), secret_store=FakeSecrets("k"), voice_ops=self.ctx["voice_ops"])
+        r_throttled = throttled.start("hello")
+        self.assertFalse(r_throttled["ok"])
+        self.assertEqual(r_throttled["reason"], "guardian_throttled")
+        self.assertEqual(r_throttled["fallback"]["path"], "local")
+        with self.assertRaises(LiveUnavailable) as ctx_exc:
+            throttled.open_session("hello")
+        self.assertIn("whisper-server", json.dumps(ctx_exc.exception.fallback))
+
+        # Handshake failure degrades cleanly (no leaked quota / no exception)
+        handshake_fail = LiveVoiceBridge(guardian=FakeGuardian(True), secret_store=FakeSecrets("fake-key"), voice_ops=self.ctx["voice_ops"])
+        with patch.object(lv._RawWebSocket, "connect", side_effect=ConnectionError("boom")):
+            r_hs = handshake_fail.start("hello")
+        self.assertFalse(r_hs["ok"])
+        self.assertEqual(r_hs["reason"], "live_handshake_failed")
+        self.assertTrue(r_hs["fallback"]["degraded"])
+
+        # LiveSession: 16k up / 24k down, barge-in interrupt, strict idle auto-close
+        class FakeWS:
+            def __init__(self):
+                self.sent = []
+                self.closed = False
+
+            def send_json(self, obj):
+                self.sent.append(obj)
+
+            def close(self):
+                self.closed = True
+
+        now = [100.0]
+        fws = FakeWS()
+        sess = LiveSession(fws, "gemini-2.5-flash-native-audio-latest", idle_timeout=5.0, max_duration=30.0, clock=lambda: now[0])
+        chunks = sess.send_audio_pcm(b"\x00\x01" * 16000 * 1)  # 1s of 16k mono PCM
+        self.assertGreaterEqual(chunks, 1)
+        self.assertEqual(fws.sent[0]["realtimeInput"]["mediaChunks"][0]["mimeType"], "audio/pcm;rate=16000")
+        sess.interrupt()
+        self.assertTrue(sess.interrupted)
+        self.assertEqual(fws.sent[-1]["clientContent"]["turnComplete"], True)
+        now[0] += 6.0
+        self.assertTrue(sess.tick())
+        self.assertTrue(sess.closed)
+        self.assertEqual(sess.close_reason, "idle_timeout")
+
+        # Status/probe routes with bridge mocked so tests stay offline
+        with patch.object(self.ctx["live_voice"], "probe", return_value={"ok": False, "configured": False, "error": "Gemini API key not configured.", "free_tier": "unverified", "results": []}) as probe_mock:
+            st, _, raw = self._req("/api/voice/live/probe", "POST", {"force": True}, headers=auth)
+            self.assertEqual(st, 200)
+            body = json.loads(raw)
+            self.assertFalse(body["ok"])
+            self.assertIn("status", body)
+            probe_mock.assert_called_once()
+        st, _, raw = self._req("/api/voice/live/status", headers=auth)
+        self.assertEqual(st, 200)
+        live_status = json.loads(raw)
+        self.assertEqual(live_status["input_rate_hz"], 16000)
+        self.assertEqual(live_status["output_rate_hz"], 24000)
+        self.assertIn("fallback", live_status)
+        self.assertEqual(live_status["fallback"]["stt"]["engine"], "whisper-server")
+
+        # 7. Per-stage metrics + p50/p95 stats
+        for i, total in enumerate((100, 200, 300, 400, 500), start=1):
+            st, _, raw = self._req(
+                "/api/voice/metrics",
+                "POST",
+                {
+                    "path": "voice_tts",
+                    "source": "at05",
+                    "ok": True,
+                    "stt_ms": 50 + i * 10,
+                    "route_ms": 20,
+                    "first_token_ms": total * 0.5,
+                    "first_audio_ms": total * 0.8,
+                    "total_ms": total,
+                },
+                headers=auth,
+            )
+            self.assertEqual(st, 201)
+            self.assertTrue(json.loads(raw)["ok"])
+
+        st, _, raw = self._req("/api/voice/metrics?source=at05&limit=50", headers=auth)
+        self.assertEqual(st, 200)
+        m = json.loads(raw)
+        self.assertEqual(m["count"], 5)
+        self.assertEqual(m["p50"]["total_ms"], 300.0)
+        self.assertEqual(m["p95"]["total_ms"], 500.0)
+        self.assertEqual(m["stages"]["total_ms"]["count"], 5)
+        self.assertGreaterEqual(m["stages"]["stt_ms"]["p95"], m["stages"]["stt_ms"]["p50"])
+        self.assertEqual(len(m["recent"]), 5)
+
+        st, _, raw = self._req("/api/voice/metrics", "POST", {"path": "bad", "total_ms": "not-a-number"}, headers=auth)
+        self.assertEqual(st, 400)
+
+
 if __name__ == "__main__":
     unittest.main()

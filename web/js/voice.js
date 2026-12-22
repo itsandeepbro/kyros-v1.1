@@ -21,6 +21,8 @@ let activeAudio = null;
 let audioUnlocked = false;
 let lastSpokenText = "";
 let lastSpokenEndedAt = 0;
+let lastBargeInAt = 0;
+export const BARGE_IN_STOP_BUDGET_MS = 180;
 
 function ensureAudioUnlocked() {
   if (audioUnlocked) return;
@@ -219,14 +221,54 @@ export function playSfx(kind = "wake") {
   } catch {}
 }
 
+async function voiceGuardAllowsSpeech() {
+  try {
+    const res = await apiJson("/api/voice/guard", { method: "GET" });
+    if (res && res.should_speak === false) return false;
+    if (res && res.guard && res.guard.should_speak === false) return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function postVoiceMetric(sample) {
+  try {
+    apiJson("/api/voice/metrics", { method: "POST", body: sample }).catch(() => {});
+  } catch {}
+}
+
 export async function speakResponse(rawText, { forceSpeak = false } = {}) {
   if (!forceSpeak && !voiceSettings.voice_response) return false;
   const clean = sanitizeSpeechText(rawText);
   if (!clean) return false;
 
+  // Presence guard: never speak aloud during calls, active recordings, DND, or gaming.
+  if (!(await voiceGuardAllowsSpeech())) {
+    postVoiceMetric({
+      path: "web_tts",
+      ok: true,
+      total_ms: 0,
+      meta: { deferred: true, guard: "silent_defer", chars: clean.length },
+    });
+    return false;
+  }
+
   lastSpokenText = clean;
+  const startedAt = Date.now();
+  let metricPosted = false;
   const markDone = (ok) => {
     lastSpokenEndedAt = Date.now();
+    if (!metricPosted) {
+      metricPosted = true;
+      postVoiceMetric({
+        path: "web_tts",
+        ok: Boolean(ok),
+        total_ms: Date.now() - startedAt,
+        first_audio_ms: Date.now() - startedAt,
+        meta: { engine: voiceSettings.voice_engine_mode || "auto", chars: clean.length },
+      });
+    }
     return ok;
   };
 
@@ -240,6 +282,9 @@ export async function speakResponse(rawText, { forceSpeak = false } = {}) {
       method: "POST",
       body: { text: clean, client_online: navigator.onLine },
     });
+    if (res.silent || res.deferred || res.engine === "guard-defer") {
+      return markDone(false);
+    }
     if (res.audio_base64) {
       const played = await playAudioBase64(res.audio_base64, res.mime_type || "audio/wav");
       if (played) return markDone(true);
@@ -264,6 +309,21 @@ export function stopSpeaking() {
   if ("speechSynthesis" in window) {
     try { window.speechSynthesis.cancel(); } catch {}
   }
+}
+
+/** 100-200ms barge-in stop: kills local playback immediately, then notifies backend. */
+export function bargeInStop(reason = "barge_in") {
+  const started = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
+  const wasSpeaking = Boolean(activeAudio) || Boolean(("speechSynthesis" in window) && window.speechSynthesis.speaking);
+  stopSpeaking();
+  lastBargeInAt = Date.now();
+  if (wasSpeaking) {
+    try {
+      apiJson("/api/tts/stop", { method: "POST", body: { reason } }).catch(() => {});
+    } catch {}
+  }
+  const elapsed = ((typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now()) - started;
+  return elapsed <= BARGE_IN_STOP_BUDGET_MS;
 }
 
 async function runOfflineStt(timeoutMs, audioPayload = null) {
@@ -429,7 +489,7 @@ export async function recordAudioAndTranscribe({ maxMs = 6500, silenceMs = 1200,
 }
 
 export async function captureVoiceTurn({ onInterim = null, timeoutMs = 12000 } = {}) {
-  stopSpeaking();
+  bargeInStop("capture_start");
   const elapsed = Date.now() - lastSpokenEndedAt;
   if (elapsed < 450) {
     await new Promise((r) => setTimeout(r, 450 - elapsed));
@@ -549,7 +609,7 @@ function setLiveTalkUI(active, stateText = "", transcriptText = "") {
 export function stopLiveTalk() {
   liveTalkAbort = true;
   liveTalkActive = false;
-  stopSpeaking();
+  bargeInStop("live_talk_stop");
   setLiveTalkUI(false);
   setOrbState("idle");
 }
@@ -785,3 +845,15 @@ export function refreshVoiceIndicators() {
 
 window.addEventListener("online", refreshVoiceIndicators);
 window.addEventListener("offline", refreshVoiceIndicators);
+window.addEventListener("pointerdown", () => {
+  if (activeAudio) bargeInStop("pointer_interrupt");
+}, { passive: true });
+window.addEventListener("keydown", (ev) => {
+  if (activeAudio && (ev.key === "Escape" || ev.key === " ")) bargeInStop("key_interrupt");
+}, { passive: true });
+if (typeof window !== "undefined") {
+  window.KyrosBargeIn = (reason) => bargeInStop(reason || "android_barge_in");
+  window.KyrosCallActive = (active) => {
+    if (active) bargeInStop("call_active");
+  };
+}

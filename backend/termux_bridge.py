@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import platform
+import queue
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
+import threading
 import time
+import wave
+from collections import OrderedDict
 import urllib.error
 import urllib.request
 import uuid
@@ -617,92 +623,396 @@ def ensure_scifi_sfx(sfx_dir: Optional[Path] = None) -> Dict[str, Path]:
     return out_paths
 
 
-def synthesize_piper_wav(text: str, out_wav: Path, jarvis_fx: bool = True) -> Dict[str, Any]:
-    """Synthesize offline J.A.R.V.I.S.-style young-man speech via Piper (`en_GB-alan-medium`) + SoX FX."""
+_PIPER_CACHE_LOCK = threading.RLock()
+_PIPER_CACHE: "OrderedDict[str, bytes]" = OrderedDict()
+_PIPER_CACHE_MAX = 48
+_PIPER_STATS = {"hits_memory": 0, "hits_disk": 0, "misses": 0}
+_PIPER_CACHE_DIR = Path(os.environ.get("KYROS_PIPER_CACHE_DIR") or (Path(tempfile.gettempdir()) / "kyros_piper_cache"))
+
+
+def _piper_cache_dir() -> Path:
+    _PIPER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    return _PIPER_CACHE_DIR
+
+
+def _piper_cache_key(text: str, jarvis_fx: bool, model_stem: str) -> str:
+    raw = f"{model_stem}|{'fx' if jarvis_fx else 'plain'}|{text}".encode("utf-8", "replace")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _piper_cache_get(key: str) -> Optional[bytes]:
+    with _PIPER_CACHE_LOCK:
+        mem = _PIPER_CACHE.get(key)
+        if mem is not None:
+            _PIPER_CACHE.move_to_end(key)
+            _PIPER_STATS["hits_memory"] += 1
+            return mem
+    disk = _piper_cache_dir() / f"{key}.wav"
+    try:
+        if disk.is_file() and disk.stat().st_size > 44:
+            data = disk.read_bytes()
+            with _PIPER_CACHE_LOCK:
+                _PIPER_CACHE[key] = data
+                _PIPER_CACHE.move_to_end(key)
+                while len(_PIPER_CACHE) > _PIPER_CACHE_MAX:
+                    _PIPER_CACHE.popitem(last=False)
+                _PIPER_STATS["hits_disk"] += 1
+            return data
+    except OSError:
+        pass
+    return None
+
+
+def _piper_cache_put(key: str, wav_bytes: bytes) -> None:
+    with _PIPER_CACHE_LOCK:
+        _PIPER_CACHE[key] = wav_bytes
+        _PIPER_CACHE.move_to_end(key)
+        while len(_PIPER_CACHE) > _PIPER_CACHE_MAX:
+            _PIPER_CACHE.popitem(last=False)
+    try:
+        target = _piper_cache_dir() / f"{key}.wav"
+        tmp = target.with_suffix(".tmp")
+        tmp.write_bytes(wav_bytes)
+        os.replace(tmp, target)
+        with _PIPER_CACHE_LOCK:
+            files = sorted(_piper_cache_dir().glob("*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for old in files[_PIPER_CACHE_MAX:]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def piper_cache_stats() -> Dict[str, Any]:
+    with _PIPER_CACHE_LOCK:
+        return {
+            "entries_memory": len(_PIPER_CACHE),
+            "cache_dir": str(_PIPER_CACHE_DIR),
+            **dict(_PIPER_STATS),
+        }
+
+
+def clear_piper_cache() -> None:
+    with _PIPER_CACHE_LOCK:
+        _PIPER_CACHE.clear()
+        for key in list(_PIPER_STATS.keys()):
+            _PIPER_STATS[key] = 0
+    try:
+        for f in _piper_cache_dir().glob("*.wav"):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+_HINGLISH_DEVANAGARI = {
+    "क्या": "kyaa", "कैसे": "kaise", "कहाँ": "kahaan", "कहां": "kahaan",
+    "है": "hai", "हैं": "hain", "था": "tha", "थी": "thee", "हूँ": "hoon", "हूं": "hoon",
+    "मैं": "main", "आप": "aap", "तुम": "tum", "मेरा": "mera", "मेरी": "meri",
+    "नमस्ते": "namaste", "ठीक": "theek", "करो": "karoh", "करना": "karnaa",
+    "नहीं": "nahee", "हाँ": "haan", "हां": "haan", "भाई": "bhaai",
+    "हाल": "haal", "आज": "aaj", "कल": "kal", "अभी": "abhee", "चलो": "chaloh",
+    "पैसा": "paisaa", "बताओ": "batao", "सुनो": "suno", "कृपया": "kripya",
+    "धन्यवाद": "dhanyavaad", "शुक्रिया": "shukriya", "क्यों": "kyon", "क्या ": "kyaa ",
+}
+
+_ROMAN_HINGLISH_POLISH = {
+    "kya": "kyaa", "kyu": "kyoon", "kyun": "kyoon", "nahi": "nahee",
+    "haan": "haan", "accha": "achha", "achha": "achha", "theek": "theek",
+    "karo": "karoh", "karna": "karnaa", "bhai": "bhaai", "abhi": "abhee",
+    "chalo": "chaloh", "paisa": "paisaa", "matlab": "matlab", "yaar": "yaar",
+    "mujhe": "mujhe", "tumhe": "tumhe", "humein": "humein", "kripya": "kripya",
+}
+
+
+def _normalize_hinglish_tts(text: str) -> str:
+    """Translate leftover Devanagari + polish common Roman Hinglish for Piper's en_GB voice."""
+    out = str(text or "")
+    # Longest-first so compounds (e.g. "क्या हाल") win over partial tokens.
+    for src, dst in sorted(_HINGLISH_DEVANAGARI.items(), key=lambda kv: -len(kv[0])):
+        if src in out:
+            out = out.replace(src, dst)
+    def _roman_repl(match: re.Match) -> str:
+        token = match.group(0)
+        repl = _ROMAN_HINGLISH_POLISH.get(token.lower())
+        if not repl:
+            return token
+        if token.isupper():
+            return repl.upper()
+        if token[:1].isupper():
+            return repl[:1].upper() + repl[1:]
+        return repl
+    out = re.sub(r"[A-Za-z]+", _roman_repl, out)
+    # Collapse duplicate whitespace introduced by transliteration and normalize punctuation spacing.
+    out = re.sub(r"\s+", " ", out)
+    out = re.sub(r"\s+([,.!?;:])", r"\1", out)
+    return out.strip()
+
+
+def normalize_tts_text(text: str) -> str:
+    """Sanitize + pronunciation-dictionary normalize + Hinglish code-switch normalization."""
     clean = re.sub(r"```[\s\S]*?```", " code block omitted. ", text or "")
     clean = re.sub(r"https?://\S+", "", clean)
-    clean = " ".join(re.sub(r"[`*_#>~|•◈⚡★↗]", " ", clean).split()).strip()[:750]
+    clean = " ".join(re.sub(r"[`*_#>~|•◈⚡★↗]", " ", clean).split()).strip()
     if not clean:
-        return {"ok": False, "error": "Text is required for Piper TTS."}
+        return ""
+    try:
+        from .voice_ops import normalize_for_tts
 
+        clean = normalize_for_tts(clean)
+    except Exception:
+        pass
+    clean = _normalize_hinglish_tts(clean)
+    return clean[:750].strip()
+
+
+def _split_sentence_chunks(text: str, max_chars: int = 240) -> List[str]:
+    parts = [p.strip() for p in re.split(r"(?<=[.!?।])\s+", str(text or "").strip()) if p.strip()]
+    if not parts:
+        return []
+    chunks: List[str] = []
+    buf = ""
+    for part in parts:
+        while len(part) > max_chars:
+            if buf:
+                chunks.append(buf)
+                buf = ""
+            chunks.append(part[:max_chars])
+            part = part[max_chars:]
+        cand = f"{buf} {part}".strip() if buf else part
+        if len(cand) <= max_chars:
+            buf = cand
+        else:
+            if buf:
+                chunks.append(buf)
+            buf = part
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+
+def _piper_setup(sample_rate: int = 22050) -> Dict[str, Any]:
     piper_bin, voices_dir, model_path = _find_piper_setup()
     if not piper_bin or not voices_dir or not model_path:
         return {"ok": False, "error": "Piper binary or en_GB-alan-medium.onnx not found in ~/piper-voices."}
-
     model_stem = model_path.stem
-    sample_rate = 22050
     cfg_json = Path(str(model_path) + ".json")
     if cfg_json.is_file():
         try:
             sample_rate = int((json.loads(cfg_json.read_text(encoding="utf-8")).get("audio") or {}).get("sample_rate") or 22050)
         except Exception:
             sample_rate = 22050
-
     env = dict(os.environ)
     env["PIPER_VOICE_PATH"] = str(voices_dir)
-    sox_exe = shutil.which("sox")
+    return {
+        "ok": True,
+        "piper_bin": piper_bin,
+        "voices_dir": voices_dir,
+        "model_path": model_path,
+        "model_stem": model_stem,
+        "sample_rate": sample_rate,
+        "env": env,
+        "sox_exe": shutil.which("sox"),
+    }
 
-    with tempfile.TemporaryDirectory(prefix="kyros_piper_") as tmp:
-        raw_path = Path(tmp) / "speech.f32"
-        try:
-            # Termux piper-tts-cli outputs 32-bit little-endian IEEE float PCM
-            proc = subprocess.run(
-                [piper_bin, "-m", model_stem, "-f", str(raw_path), "--", clean],
-                capture_output=True,
-                env=env,
-                timeout=20.0,
-                check=False,
-            )
-            if proc.returncode != 0 or not raw_path.is_file() or raw_path.stat().st_size == 0:
-                err_txt = (proc.stderr or b"").decode("utf-8", "replace").strip()
-                return {"ok": False, "error": err_txt or "Piper produced empty audio."}
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": f"Piper synthesis failed: {exc}"}
 
-        out_wav.parent.mkdir(parents=True, exist_ok=True)
-        if sox_exe:
-            fx_args = (
-                ["gain", "-7", "highpass", "90", "compand", "0.02,0.12", "-60,-60,-22,-10,0,-3", "treble", "+2.5", "tempo", "1.06", "pitch", "-35", "reverb", "10", "40", "30", "0", "norm", "-2"]
-                if jarvis_fx
-                else ["gain", "-5", "norm", "-2"]
-            )
-            conv = _run_argv(
-                [sox_exe, "-t", "raw", "-r", str(sample_rate), "-e", "floating-point", "-b", "32", "-c", "1", str(raw_path), "-e", "signed-integer", "-b", "16", "-c", "1", str(out_wav), *fx_args],
-                timeout=12.0,
-            )
-            if conv["ok"] and out_wav.is_file():
-                return {"ok": True, "engine": "piper", "voice": model_stem, "wav_path": str(out_wav)}
-
-        # Pure Python float32 -> int16 WAV fallback if SoX is unavailable
-        import struct
-        import wave
-        raw_bytes = raw_path.read_bytes()
-        n_samples = len(raw_bytes) // 4
-        floats = struct.unpack(f"<{n_samples}f", raw_bytes[: n_samples * 4])
-        pcm16 = struct.pack(f"<{n_samples}h", *(max(-32767, min(32767, int(f * 28000))) for f in floats))
-        with wave.open(str(out_wav), "wb") as wf:
+def _float32_to_wav_bytes(raw_bytes: bytes, sample_rate: int) -> bytes:
+    n_samples = len(raw_bytes) // 4
+    if n_samples <= 0:
+        return b""
+    floats = struct.unpack(f"<{n_samples}f", raw_bytes[: n_samples * 4])
+    pcm16 = struct.pack(
+        f"<{n_samples}h",
+        *(max(-32767, min(32767, int(f * 28000))) for f in floats),
+    )
+    with tempfile.TemporaryDirectory(prefix="kyros_piper_wav_") as tmp:
+        wav_path = Path(tmp) / "speech.wav"
+        with wave.open(str(wav_path), "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
             wf.setframerate(sample_rate)
             wf.writeframes(pcm16)
-        return {"ok": True, "engine": "piper", "voice": model_stem, "wav_path": str(out_wav)}
+        return wav_path.read_bytes()
+
+
+def _piper_synth_bytes_blocking(clean: str, jarvis_fx: bool) -> Dict[str, Any]:
+    started = time.monotonic()
+    setup = _piper_setup()
+    if not setup.get("ok"):
+        return setup
+    model_stem = setup["model_stem"]
+    sample_rate = int(setup["sample_rate"])
+    cache_key = _piper_cache_key(clean, jarvis_fx, model_stem)
+    cached = _piper_cache_get(cache_key)
+    if cached is not None:
+        return {
+            "ok": True,
+            "engine": "piper",
+            "voice": model_stem,
+            "wav_bytes": cached,
+            "cached": True,
+            "cache_key": cache_key,
+            "synthesis_ms": round((time.monotonic() - started) * 1000.0, 1),
+        }
+    with _PIPER_CACHE_LOCK:
+        _PIPER_STATS["misses"] += 1
+    chunks = _split_sentence_chunks(clean)
+    if not chunks:
+        return {"ok": False, "error": "Text is required for Piper TTS."}
+    # Piper's CLI reads newline-delimited sentences from stdin in warm model-load order.
+    piper_text = "\n".join(chunks)
+    try:
+        with subprocess.Popen(
+            [setup["piper_bin"], "-m", model_stem, "--output-raw", "-"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=setup["env"],
+        ) as proc:
+            out_raw, err_raw = proc.communicate(piper_text.encode("utf-8"), timeout=20.0)
+            rc = proc.returncode
+        if rc != 0 or not out_raw:
+            err_txt = (err_raw or b"").decode("utf-8", "replace").strip()
+            return {"ok": False, "error": err_txt or "Piper produced empty audio."}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "Piper synthesis timed out after 20s."}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"Piper synthesis failed: {exc}"}
+
+    wav_bytes = b""
+    sox_exe = setup.get("sox_exe")
+    if sox_exe:
+        fx_args = (
+            ["gain", "-7", "highpass", "90", "compand", "0.02,0.12", "-60,-60,-22,-10,0,-3", "treble", "+2.5", "tempo", "1.06", "pitch", "-35", "reverb", "10", "40", "30", "0", "norm", "-2"]
+            if jarvis_fx
+            else ["gain", "-5", "norm", "-2"]
+        )
+        try:
+            with tempfile.TemporaryDirectory(prefix="kyros_piper_fx_") as tmp:
+                out_wav = Path(tmp) / "fx.wav"
+                with subprocess.Popen(
+                    [
+                        sox_exe, "-t", "raw", "-r", str(sample_rate), "-e", "floating-point",
+                        "-b", "32", "-c", "1", "-", "-e", "signed-integer", "-b", "16",
+                        "-c", "1", str(out_wav), *fx_args,
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                ) as fx:
+                    _, fx_err = fx.communicate(out_raw, timeout=12.0)
+                    fx_rc = fx.returncode
+                if fx_rc == 0 and out_wav.is_file() and out_wav.stat().st_size > 44:
+                    wav_bytes = out_wav.read_bytes()
+        except Exception:
+            wav_bytes = b""
+    if not wav_bytes:
+        wav_bytes = _float32_to_wav_bytes(out_raw, sample_rate)
+    if not wav_bytes:
+        return {"ok": False, "error": "Piper audio conversion produced empty WAV."}
+    _piper_cache_put(cache_key, wav_bytes)
+    return {
+        "ok": True,
+        "engine": "piper",
+        "voice": model_stem,
+        "wav_bytes": wav_bytes,
+        "cached": False,
+        "cache_key": cache_key,
+        "chunks": len(chunks),
+        "synthesis_ms": round((time.monotonic() - started) * 1000.0, 1),
+    }
+
+
+class _PiperWorker:
+    """Persistent single background worker + sentence-chunk queue (no per-call thread churn)."""
+
+    def __init__(self) -> None:
+        self._queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+        self._start_lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+
+    def _ensure_started(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        with self._start_lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._loop, name="kyros-piper-worker", daemon=True)
+                self._thread.start()
+
+    def _loop(self) -> None:
+        while True:
+            job = self._queue.get()
+            try:
+                holder = job["holder"]
+                try:
+                    holder["result"] = _piper_synth_bytes_blocking(job["text"], job["jarvis_fx"])
+                except Exception as exc:  # noqa: BLE001
+                    holder["result"] = {"ok": False, "error": f"Piper worker failed: {exc}"}
+                finally:
+                    job["event"].set()
+            finally:
+                self._queue.task_done()
+
+    def submit(self, text: str, jarvis_fx: bool) -> Dict[str, Any]:
+        self._ensure_started()
+        event = threading.Event()
+        holder: Dict[str, Any] = {}
+        self._queue.put({"text": text, "jarvis_fx": jarvis_fx, "event": event, "holder": holder})
+        if not event.wait(timeout=32.0):
+            return {"ok": False, "error": "Piper worker queue timed out."}
+        return holder.get("result") or {"ok": False, "error": "Piper worker returned no result."}
+
+
+_PIPER_WORKER = _PiperWorker()
+
+
+def synthesize_piper_wav(text: str, out_wav: Path, jarvis_fx: bool = True) -> Dict[str, Any]:
+    """Synthesize offline J.A.R.V.I.S.-style speech via persistent Piper worker + WAV cache."""
+    clean = normalize_tts_text(text)
+    if not clean:
+        return {"ok": False, "error": "Text is required for Piper TTS."}
+    res = _PIPER_WORKER.submit(clean, bool(jarvis_fx))
+    if not res.get("ok"):
+        return res
+    try:
+        out_wav = Path(out_wav)
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        out_wav.write_bytes(res["wav_bytes"])
+    except OSError as exc:
+        return {"ok": False, "error": f"Could not write Piper WAV: {exc}"}
+    return {
+        "ok": True,
+        "engine": "piper",
+        "voice": res.get("voice", "en_GB-alan-medium"),
+        "wav_path": str(out_wav),
+        "cached": bool(res.get("cached")),
+        "synthesis_ms": res.get("synthesis_ms"),
+        "normalized_text": clean,
+    }
 
 
 def synthesize_piper_tts(text: str, jarvis_fx: bool = True) -> Dict[str, Any]:
     """Synthesize J.A.R.V.I.S.-style Piper WAV audio as base64 for /api/tts."""
-    with tempfile.TemporaryDirectory(prefix="kyros_piper_api_") as tmp:
-        out_wav = Path(tmp) / "reply.wav"
-        res = synthesize_piper_wav(text, out_wav, jarvis_fx=jarvis_fx)
-        if not res.get("ok") or not out_wav.is_file():
-            return res
-        wav_bytes = out_wav.read_bytes()
-        return {
-            "ok": True,
-            "engine": "piper",
-            "voice": res.get("voice", "en_GB-alan-medium"),
-            "mime_type": "audio/wav",
-            "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
-        }
+    clean = normalize_tts_text(text)
+    if not clean:
+        return {"ok": False, "error": "Text is required for Piper TTS."}
+    res = _PIPER_WORKER.submit(clean, bool(jarvis_fx))
+    if not res.get("ok"):
+        return res
+    return {
+        "ok": True,
+        "engine": "piper",
+        "voice": res.get("voice", "en_GB-alan-medium"),
+        "mime_type": "audio/wav",
+        "audio_base64": base64.b64encode(res["wav_bytes"]).decode("ascii"),
+        "cached": bool(res.get("cached")),
+        "synthesis_ms": res.get("synthesis_ms"),
+        "normalized_text": clean,
+    }
 
 
 def play_wav_sync(wav_path: Path, timeout: float = 25.0) -> bool:

@@ -83,6 +83,7 @@ from .termux_bridge import (
     get_tts_engines,
     get_voice_capabilities,
     inspect_command_plan,
+    normalize_tts_text,
     play_wav_sync,
     probe_termux_api,
     run_termux_api,
@@ -95,7 +96,9 @@ from .termux_bridge import (
     transcribe_audio_blob,
 )
 from .device_tools import make_phone_call
+from .live_voice import LiveVoiceBridge, LiveUnavailable
 from .providers import is_chat_capable_model
+from .voice_ops import VoiceOps, configure_pronunciation_store
 from .web_search import run_web_search
 
 APP_VERSION = "1.0.0-termux"
@@ -305,6 +308,8 @@ class KyrosHandler(BaseHTTPRequestHandler):
     guardian: Guardian
     cortex: CortexEngine
     secret_store: SecretStore
+    voice_ops: VoiceOps
+    live_voice: LiveVoiceBridge
     sessions: SessionManager
     started_at: float
     roots: List[Path]
@@ -427,6 +432,43 @@ class KyrosHandler(BaseHTTPRequestHandler):
             if ctl.is_file():
                 subprocess.run(["bash", str(ctl), "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
         return self._read_hud_state()
+
+    def _voice_tts_guard(self, text: str, source: str = "tts") -> Optional[Dict[str, Any]]:
+        """Return a silent-defer payload (and record it) when the presence guard is muted."""
+        try:
+            decision = self.voice_ops.guard_decision(text)
+        except Exception:
+            return None
+        if decision.get("speak"):
+            return None
+        try:
+            self.voice_ops.record_metrics(
+                {
+                    "path": source,
+                    "ok": True,
+                    "total_ms": 0.0,
+                    "meta": {"deferred": True, "reasons": decision.get("reasons") or []},
+                },
+                source="guard",
+            )
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "speak": False,
+            "silent": True,
+            "deferred": True,
+            "engine": "guard-defer",
+            "guard": decision,
+            "reason": decision.get("reason"),
+            "text": "",
+        }
+
+    def _record_voice_metric(self, sample: Dict[str, Any], source: str = "") -> None:
+        try:
+            self.voice_ops.record_metrics(sample, source=source)
+        except Exception:
+            pass
 
     def _handle_hud_ask(self, body: Dict[str, Any]) -> None:
         message = str(body.get("message") or "").strip()
@@ -718,12 +760,30 @@ class KyrosHandler(BaseHTTPRequestHandler):
         self.db.add_message(conv_id, "assistant", reply_text, model_used=model_used, meta=hud_meta)
         self._write_hud_exchange(message, reply_text, mode="IDLE")
 
+        tts_deferred = False
+        tts_guard: Optional[Dict[str, Any]] = None
         if trigger_tts:
-            try:
-                tmp_wav = Path.home() / ".kyros-wake" / "hud_reply.wav"
-                _speak_piper_server(reply_text, tmp_wav)
-            except Exception:
-                pass
+            tts_guard = self._voice_tts_guard(reply_text, source="hud")
+            if tts_guard is not None:
+                tts_deferred = True
+            else:
+                tts_started = time.monotonic()
+                tts_ok = False
+                try:
+                    tmp_wav = Path.home() / ".kyros-wake" / "hud_reply.wav"
+                    tts_ok = bool(_speak_piper_server(reply_text, tmp_wav))
+                except Exception:
+                    tts_ok = False
+                self._record_voice_metric(
+                    {
+                        "path": "hud",
+                        "ok": tts_ok,
+                        "total_ms": round((time.monotonic() - tts_started) * 1000.0, 2),
+                        "first_audio_ms": round((time.monotonic() - tts_started) * 1000.0, 2),
+                        "meta": {"source": source, "model": model_used},
+                    },
+                    source="hud",
+                )
 
         resp_payload: Dict[str, Any] = {
             "ok": True,
@@ -733,6 +793,11 @@ class KyrosHandler(BaseHTTPRequestHandler):
             "you": message,
             "kyros": reply_text,
         }
+        if tts_deferred:
+            resp_payload["tts_deferred"] = True
+            resp_payload["tts_silent"] = True
+            if tts_guard is not None:
+                resp_payload["guard"] = tts_guard.get("guard")
         if open_url:
             resp_payload["open_url"] = open_url
             resp_payload["full_url"] = full_url
@@ -887,6 +952,20 @@ class KyrosHandler(BaseHTTPRequestHandler):
             except ValueError:
                 body = {}
             self._json(self._toggle_hud_state(str(body.get("action") or "expand_toggle")))
+            return
+
+        if path == "/api/voice/guard" and method == "POST" and str(self.headers.get("X-Kyros-Native") or "") == "1":
+            if not self._origin_is_safe():
+                self._error(403, "Cross-origin request blocked.")
+                return
+            try:
+                body = self._read_json()
+            except ValueError as exc:
+                self._error(400, str(exc))
+                return
+            state = self.voice_ops.update_guard(body, source=str(body.get("source") or "android"))
+            decision = self.voice_ops.guard_decision(str(body.get("utterance") or ""))
+            self._json({"ok": True, "guard": state, **state, "decision": decision})
             return
 
         if path == "/api/hud/ask" and method == "POST":
@@ -1444,8 +1523,123 @@ class KyrosHandler(BaseHTTPRequestHandler):
                 "termux_stt_available": tapi["speech_to_text"]["installed"],
                 "termux_tts_available": tapi["tts_speak"]["installed"],
                 "tts_engines": eng.get("engines") or [],
+                "voice_ops": self.voice_ops.overview(),
+                "guard": self.voice_ops.guard_state(),
+                "live": self.live_voice.status(),
                 **caps,
             })
+            return
+
+        # ---- Phase 4: pronunciation dictionary, presence guard, metrics, Live status/probe ----
+        if path == "/api/voice/dictionary/preview" and method in ("GET", "POST"):
+            text = str(body.get("text") if method == "POST" else (query.get("text") or [""])[0])
+            preview = self.voice_ops.preview(text)
+            self._json({
+                "ok": True,
+                "original": preview.get("original", text),
+                "normalized": normalize_tts_text(text),
+                "applied": preview.get("applied") or [],
+            })
+            return
+
+        if path == "/api/voice/dictionary" and method == "GET":
+            entries = self.voice_ops.list_dictionary(
+                query=(query.get("q") or [""])[0],
+                category=(query.get("category") or [""])[0],
+                include_disabled=str((query.get("include_disabled") or ["1"])[0]).lower() not in ("0", "false", "no"),
+            )
+            self._json({"ok": True, "entries": entries, "count": len(entries)})
+            return
+
+        if path == "/api/voice/dictionary" and method == "POST":
+            try:
+                entry = self.voice_ops.save_entry(body)
+            except ValueError as exc:
+                self._error(400, str(exc))
+                return
+            created = bool(entry.pop("_created", False))
+            self._json({"ok": True, "entry": entry}, status=201 if created else 200)
+            return
+
+        if path.startswith("/api/voice/dictionary/"):
+            entry_id = urllib.parse.unquote(path[len("/api/voice/dictionary/"):].strip("/"))
+            if method == "GET":
+                entry = self.voice_ops.get_entry(entry_id)
+                if not entry:
+                    self._error(404, "Dictionary entry not found.")
+                    return
+                self._json({"ok": True, "entry": entry})
+                return
+            if method == "PATCH":
+                try:
+                    entry = self.voice_ops.patch_entry(entry_id, body)
+                except ValueError as exc:
+                    self._error(400, str(exc))
+                    return
+                if not entry:
+                    self._error(404, "Dictionary entry not found.")
+                    return
+                self._json({"ok": True, "entry": entry})
+                return
+            if method == "DELETE":
+                if not self.voice_ops.delete_entry(entry_id):
+                    self._error(404, "Dictionary entry not found.")
+                    return
+                self._json({"ok": True, "deleted": entry_id})
+                return
+
+        if path == "/api/voice/guard":
+            if method == "GET":
+                state = self.voice_ops.guard_state()
+                self._json({
+                    "ok": True,
+                    "guard": state,
+                    "decision": self.voice_ops.guard_decision(str((query.get("utterance") or [""])[0])),
+                    **state,
+                })
+                return
+            if method in ("POST", "PATCH"):
+                state = self.voice_ops.update_guard(body, source=str(body.get("source") or "api"))
+                decision = self.voice_ops.guard_decision(str(body.get("utterance") or ""))
+                self._json({"ok": True, "guard": state, "decision": decision, **state})
+                return
+
+        if path == "/api/voice/metrics":
+            if method == "GET":
+                try:
+                    limit = int((query.get("limit") or ["100"])[0])
+                except ValueError:
+                    limit = 100
+                src = (query.get("source") or [""])[0]
+                summary = self.voice_ops.metrics_summary(limit=limit, source=src)
+                self._json({
+                    "ok": True,
+                    **summary,
+                    "summary": summary,
+                    "recent": self.voice_ops.list_metrics(limit=min(limit, 100), source=src),
+                })
+                return
+            if method == "POST":
+                try:
+                    sample = self.voice_ops.record_metrics(body, source=str(body.get("source") or "api"))
+                except ValueError as exc:
+                    self._error(400, str(exc))
+                    return
+                self._json({"ok": True, "metric": sample}, status=201)
+                return
+
+        if path == "/api/voice/live/status" and method in ("GET", "POST"):
+            self._json(self.live_voice.status())
+            return
+
+        if path == "/api/voice/live/probe" and method in ("GET", "POST"):
+            force = bool(body.get("force", method == "GET")) if method == "POST" else False
+            try:
+                result = self.live_voice.probe(force=force)
+            except Exception as exc:  # noqa: BLE001
+                self._error(500, f"Gemini Live probe failed: {exc}")
+                return
+            self._json({"ok": bool(result.get("ok")), "probe": result, "status": self.live_voice.status()})
             return
 
         if path == "/api/voice/stt" and method == "POST":
@@ -1458,7 +1652,18 @@ class KyrosHandler(BaseHTTPRequestHandler):
             if mode == "auto" and client_online:
                 self._error(409, "Online mode active: Termux speech-to-text is used only when offline (or set Voice Mode to Force Termux in Settings).")
                 return
+            stt_started = time.monotonic()
             res = run_termux_speech_to_text(timeout=float(body.get("timeout") or 15.0))
+            self._record_voice_metric(
+                {
+                    "path": "stt",
+                    "ok": bool(res.get("ok")),
+                    "stt_ms": round((time.monotonic() - stt_started) * 1000.0, 2),
+                    "total_ms": round((time.monotonic() - stt_started) * 1000.0, 2),
+                    "meta": {"engine": res.get("source", "termux")},
+                },
+                source="stt",
+            )
             db.log_audit("voice", "termux_stt", "offline" if not client_online else "forced", "ok" if res.get("ok") else "error")
             self._json(res, status=200 if res.get("ok") else 400)
             return
@@ -1491,20 +1696,47 @@ class KyrosHandler(BaseHTTPRequestHandler):
             if not text:
                 self._json({"ok": False, "error": "Text is required for TTS."})
                 return
+            guard_defer = self._voice_tts_guard(text, source="tts")
+            if guard_defer is not None:
+                self._json(guard_defer)
+                return
             client_online = bool(body.get("client_online", True))
             mode = str(settings.get("voice_engine_mode") or "auto")
             voice_name = str(body.get("voice") or "en-IN-PrabhatNeural")
+            started = time.monotonic()
             # Primary offline/Sci-Fi J.A.R.V.I.S. neural voice via installed Piper (en_GB-alan-medium)
             if mode != "browser_only":
                 piper_res = synthesize_piper_tts(text, jarvis_fx=True)
                 if piper_res.get("ok"):
+                    elapsed = round((time.monotonic() - started) * 1000.0, 2)
+                    self._record_voice_metric(
+                        {
+                            "path": "tts",
+                            "ok": True,
+                            "first_audio_ms": elapsed,
+                            "total_ms": elapsed,
+                            "meta": {"engine": "piper", "cached": piper_res.get("cached"), "voice": piper_res.get("voice")},
+                        },
+                        source="tts",
+                    )
+                    piper_res.setdefault("total_ms", elapsed)
                     self._json(piper_res)
                     return
             if client_online and mode != "force_termux":
                 edge_res = synthesize_edge_tts(text, voice=voice_name)
                 if edge_res.get("ok"):
+                    elapsed = round((time.monotonic() - started) * 1000.0, 2)
+                    self._record_voice_metric(
+                        {"path": "tts", "ok": True, "first_audio_ms": elapsed, "total_ms": elapsed, "meta": {"engine": "edge-tts"}},
+                        source="tts",
+                    )
                     self._json(edge_res)
                     return
+            elapsed = round((time.monotonic() - started) * 1000.0, 2)
+            self._record_voice_metric(
+                {"path": "tts", "ok": True, "total_ms": elapsed, "meta": {"engine": "browser-fallback"}},
+                source="tts",
+            )
             # No termux-tts-speak fallback: Piper is the installed J.A.R.V.I.S. voice.
             self._json({"ok": True, "engine": "browser", "fallback": "browser"})
             return
@@ -1516,13 +1748,34 @@ class KyrosHandler(BaseHTTPRequestHandler):
             if not text:
                 self._json({"ok": False, "error": "Text is required for TTS."})
                 return
+            guard_defer = self._voice_tts_guard(text, source="voice_tts")
+            if guard_defer is not None:
+                self._json(guard_defer)
+                return
             if mode == "browser_only":
                 self._error(409, "Browser-only voice mode is active.")
                 return
+            started = time.monotonic()
             piper_res = synthesize_piper_tts(text, jarvis_fx=True)
+            elapsed = round((time.monotonic() - started) * 1000.0, 2)
             if piper_res.get("ok"):
+                self._record_voice_metric(
+                    {
+                        "path": "voice_tts",
+                        "ok": True,
+                        "first_audio_ms": elapsed,
+                        "total_ms": elapsed,
+                        "meta": {"engine": "piper", "cached": piper_res.get("cached")},
+                    },
+                    source="voice_tts",
+                )
+                piper_res.setdefault("total_ms", elapsed)
                 self._json(piper_res)
                 return
+            self._record_voice_metric(
+                {"path": "voice_tts", "ok": False, "total_ms": elapsed, "meta": {"error": piper_res.get("error")}},
+                source="voice_tts",
+            )
             self._json({"ok": False, "error": piper_res.get("error") or "Piper TTS unavailable."}, status=400)
             return
 
@@ -3038,6 +3291,9 @@ def build_server(
     creator_ops = CreatorOps(db, memory_graph, workspace_root=config.data_dir / "creator_workspace")
     predictor = PlanPredictor(db)
     secret_store = SecretStore(config.data_dir / "secrets.json")
+    voice_ops = VoiceOps(db)
+    configure_pronunciation_store(voice_ops)
+    live_voice = LiveVoiceBridge(guardian=guardian, secret_store=secret_store, voice_ops=voice_ops)
     bridge_token = load_or_create_bridge_token(config.data_dir / ".bridge_token")
     code = pairing_code or generate_pairing_code()
     sessions = SessionManager(code, bridge_token)
@@ -3054,6 +3310,8 @@ def build_server(
     BoundHandler.guardian = guardian
     BoundHandler.cortex = cortex
     BoundHandler.secret_store = secret_store
+    BoundHandler.voice_ops = voice_ops
+    BoundHandler.live_voice = live_voice
     BoundHandler.sessions = sessions
     BoundHandler.started_at = time.time()
     BoundHandler.roots = roots
@@ -3073,6 +3331,8 @@ def build_server(
         "guardian": guardian,
         "cortex": cortex,
         "secret_store": secret_store,
+        "voice_ops": voice_ops,
+        "live_voice": live_voice,
         "pairing_code": code,
         "bridge_token": bridge_token,
         "watcher": watcher,
