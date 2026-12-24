@@ -55,6 +55,8 @@ _APP_PACKAGE_HINTS: Dict[str, str] = {
     "whatsapp": "com.whatsapp",
     "chrome": "com.android.chrome",
     "browser": "com.android.chrome",
+    "google": "com.android.chrome",
+    "google chrome": "com.android.chrome",
     "telegram": "org.telegram.messenger",
     "instagram": "com.instagram.android",
     "spotify": "com.spotify.music",
@@ -72,6 +74,7 @@ _APP_PACKAGE_HINTS: Dict[str, str] = {
     "rapido": "com.rapido.passenger",
     "minecraft": "com.mojang.minecraftpe",
     "chatgpt": "com.openai.chatgpt",
+    "gemini": "com.google.android.apps.bard",
     "files": "com.android.documentsui",
     "phone": "com.google.android.dialer",
     "dialer": "com.google.android.dialer",
@@ -245,13 +248,28 @@ def get_recent_sms(limit: int = 5) -> Dict[str, Any]:
 
 @needle_tool(triggers=[r"\bsend\s+(an?\s+)?sms\b", r"\btext\s+\+?\d+\b", r"\bsend\s+text\s+message\b"])
 def send_sms(phone_number: str, message: str) -> Dict[str, Any]:
-    """Send an SMS text message to a phone number."""
+    """Send an SMS text message to a phone number or saved contact name."""
     num = str(phone_number or "").strip()
     msg = str(message or "").strip()
     if not num or not msg:
         return {"ok": False, "error": "phone_number and message are required"}
+    resolved_name = ""
+    if len(re.sub(r"\D", "", num)) < 3:
+        c_res = search_contacts(num)
+        matches = c_res.get("data") if isinstance(c_res, dict) else None
+        if isinstance(matches, list) and matches:
+            first = matches[0]
+            resolved_name = str(first.get("name") or num)
+            num = re.sub(r"[^0-9+]", "", str(first.get("phone") or first.get("number") or ""))
+        if len(re.sub(r"\D", "", num)) < 3:
+            return {
+                "ok": False,
+                "needs_contact": True,
+                "contact_query": phone_number,
+                "error": f"No phone number saved for '{phone_number}'. Save the contact first or use full number.",
+            }
     res = _run_cmd(["termux-sms-send", "-n", num, msg], timeout=12.0)
-    return {"ok": res["ok"], "phone_number": num, **res}
+    return {"ok": res["ok"], "phone_number": num, "contact": resolved_name, **res}
 
 
 @needle_tool(triggers=[r"\bcall\s+[a-z0-9+._\s-]+\b", r"\bmake\s+(?:a\s+)?(?:phone\s+)?call\b", r"\bdial\b", r"\bring\s+[a-z0-9+._\s-]+\b"])
@@ -287,6 +305,7 @@ def make_phone_call(phone_number: str = "", contact_name: str = "") -> Dict[str,
         return {
             **res,
             "ok": True,
+            "call_placed": True,
             "phone_number": digits,
             "contact_name": resolved_name,
             "method": "termux-telephony-call",
@@ -294,19 +313,96 @@ def make_phone_call(phone_number: str = "", contact_name: str = "") -> Dict[str,
             "launch_intent_url": launch_intent_url,
         }
 
-    # Fallback: launch Android Call / Dial activity cleanly via am start
+    # Fallback: launch Android Dial activity (user must tap Call to place it)
     am_bin = "termux-am" if _resolve_bin("termux-am") else "am"
     am_res = _run_cmd([am_bin, "start", "--user", "0", "-a", "android.intent.action.DIAL", "-d", tel_uri], timeout=8.0)
+    if am_res.get("ok"):
+        return {
+            **am_res,
+            "ok": True,
+            "call_placed": False,
+            "phone_number": digits,
+            "contact_name": resolved_name,
+            "method": "android_dialer_fallback",
+            "open_url": tel_uri,
+            "launch_intent_url": launch_intent_url,
+            "termux_error": res.get("stderr") or res.get("error") or "",
+            "stdout": f"Dialer opened for {resolved_name or digits} ({digits}); press Call to place it.",
+        }
     return {
-        "ok": bool(am_res.get("ok")) or bool(tel_uri),
+        "ok": False,
+        "call_placed": False,
         "phone_number": digits,
         "contact_name": resolved_name,
-        "method": "android_dialer_fallback",
+        "method": "failed",
         "open_url": tel_uri,
         "launch_intent_url": launch_intent_url,
-        "termux_error": res.get("stderr") or res.get("error") or "",
+        "error": (res.get("stderr") or res.get("error") or "Termux telephony call failed")
+        + (f"; dialer fallback failed: {am_res.get('stderr') or am_res.get('error') or 'am start failed'}" if not am_res.get("ok") else ""),
         "stderr": am_res.get("stderr", ""),
-        "stdout": am_res.get("stdout", "") or f"Dialing {resolved_name or digits} ({digits})",
+    }
+
+
+def _resolve_contact_or_number(raw_target: str) -> Dict[str, Any]:
+    raw = str(raw_target or "").strip()
+    if not raw:
+        return {"ok": False, "error": "Contact name or phone number is required."}
+    digits = re.sub(r"[^0-9+]", "", raw)
+    resolved_name = ""
+    if len(re.sub(r"\D", "", digits)) < 3:
+        c_res = search_contacts(raw)
+        matches = c_res.get("data") if isinstance(c_res, dict) else None
+        if isinstance(matches, list) and matches:
+            first = matches[0]
+            resolved_name = str(first.get("name") or raw)
+            digits = re.sub(r"[^0-9+]", "", str(first.get("phone") or first.get("number") or ""))
+    if len(re.sub(r"\D", "", digits)) < 3:
+        return {
+            "ok": False,
+            "needs_contact": True,
+            "contact_query": raw,
+            "error": f"No phone number saved for '{raw}'. Save the contact first or use full number.",
+        }
+    return {"ok": True, "phone_number": digits, "contact": resolved_name}
+
+
+@needle_tool(triggers=[r"\bwhatsapp\b.*\b(message|send|text|draft)\b", r"\bsend\s+(?:a\s+)?whatsapp\b", r"\bmessage\s+.+\s+on\s+whatsapp\b"])
+def send_whatsapp_message(contact_or_phone: str, message: str) -> Dict[str, Any]:
+    """Open a prefilled WhatsApp chat draft to a contact/number. Send is never tapped automatically."""
+    resolved = _resolve_contact_or_number(contact_or_phone)
+    msg = str(message or "").strip()
+    if not resolved.get("ok"):
+        return {**resolved, "contact_or_phone": contact_or_phone}
+    if not msg:
+        return {"ok": False, "error": "WhatsApp message text is required.", "contact_or_phone": contact_or_phone}
+    digits = str(resolved["phone_number"])
+    who = str(resolved.get("contact") or digits)
+    uri = f"https://wa.me/{re.sub(r'[^0-9]', '', digits)}?text={urllib.parse.quote(msg)}"
+    am_bin = "termux-am" if _resolve_bin("termux-am") else "am"
+    res = _run_cmd([
+        am_bin, "start", "--user", "0", "-a", "android.intent.action.VIEW",
+        "-d", uri, "-p", "com.whatsapp",
+    ], timeout=8.0)
+    if not res.get("ok"):
+        # Try launching the WhatsApp package directly with the same VIEW intent (no -p).
+        res2 = _run_cmd([
+            am_bin, "start", "--user", "0", "-a", "android.intent.action.VIEW", "-d", uri,
+        ], timeout=8.0)
+        if res2.get("ok"):
+            res = res2
+    ok = bool(res.get("ok"))
+    return {
+        **res,
+        "ok": ok,
+        "draft_opened": ok,
+        "contact_or_phone": contact_or_phone,
+        "contact": who,
+        "phone_number": digits,
+        "message": msg,
+        "open_url": uri,
+        "sent": False,
+        "note": "WhatsApp draft opened; press Send manually to deliver." if ok else (res.get("stderr") or "Could not open WhatsApp."),
+        "error": "" if ok else (res.get("stderr") or res.get("error") or "Could not open WhatsApp intent."),
     }
 
 
@@ -409,16 +505,33 @@ def _resolve_package_name(package_or_app_name: str) -> Optional[str]:
     if "." in raw and " " not in raw:
         return raw
     low = raw.lower()
+    low_base = re.sub(r"\s+app$", "", low).strip()
     if low in _APP_PACKAGE_HINTS:
         return _APP_PACKAGE_HINTS[low]
-    # Offline package scan via Android cmd package
+    if low_base in _APP_PACKAGE_HINTS:
+        return _APP_PACKAGE_HINTS[low_base]
+    # Offline package scan via Android cmd package (with common label aliases)
     pkg_res = _run_cmd(["cmd", "package", "list", "packages"], timeout=8.0)
     if pkg_res.get("ok"):
-        needle_tok = re.sub(r"[^a-z0-9]", "", low)
-        for line in pkg_res.get("stdout", "").splitlines():
-            pkg = line.replace("package:", "").strip()
-            if needle_tok and needle_tok in pkg.lower():
-                return pkg
+        packages = [line.replace("package:", "").strip() for line in pkg_res.get("stdout", "").splitlines()]
+        aliases = {
+            "notepad": ["notepad", "notes", "note", "keep", "notebook"],
+            "note": ["notes", "note", "keep", "notebook"],
+            "notes": ["notes", "note", "keep", "notebook"],
+            "voice recorder": ["recorder"],
+            "recorder": ["recorder"],
+            "google": ["chrome"],
+            "browser": ["chrome", "firefox", "brave"],
+            "chatgpt": ["chatgpt", "openai"],
+            "gemini": ["bard", "gemini"],
+        }
+        tokens = aliases.get(low_base, [re.sub(r"[^a-z0-9]", "", low_base)])
+        for token in tokens:
+            if len(token) < 3:
+                continue
+            for pkg in packages:
+                if token in pkg.lower().replace(".", ""):
+                    return pkg
     return None
 
 
@@ -449,7 +562,7 @@ def open_android_app(app_name: str, query: str = "") -> Dict[str, Any]:
             launch_intent_url = f"intent:#Intent;action=android.intent.action.VIEW;data=spotify%3Asearch%3A{enc_q};package={pkg};end"
         elif pkg == "com.android.vending" or "play store" in low_name:
             launch_intent_url = f"intent:#Intent;action=android.intent.action.VIEW;data=market%3A%2F%2Fsearch%3Fq%3D{enc_q};package={pkg};end"
-        elif pkg == "com.android.chrome" or low_name in ("chrome", "browser"):
+        elif pkg == "com.android.chrome" or low_name in ("chrome", "browser", "google", "google chrome"):
             open_url = f"https://www.google.com/search?q={enc_q}"
             launch_intent_url = f"intent://www.google.com/search?q={enc_q}#Intent;scheme=https;package={pkg};end"
         elif pkg == "ai.antigem" or low_name in ("antigem", "antiterm"):
@@ -499,9 +612,12 @@ def open_android_app(app_name: str, query: str = "") -> Dict[str, Any]:
     res = _run_cmd(argv, timeout=8.0)
     combined = f"{res.get('stdout', '')}\n{res.get('stderr', '')}".lower()
     bal_blocked = "background activity" in combined or "not allowed to start" in combined
-    return {
+    # Honest success: am start succeeded, or Android blocked a background launch but we
+    # have a foreground browser URL the UI can open directly.
+    ok = bool(res.get("ok")) or (bal_blocked and bool(open_url))
+    out = {
         **res,
-        "ok": bool(res.get("ok")) or bool(launch_intent_url),
+        "ok": ok,
         "app": app_name,
         "package": pkg,
         "query": clean_q,
@@ -511,6 +627,9 @@ def open_android_app(app_name: str, query: str = "") -> Dict[str, Any]:
         "launch_intent_url": launch_intent_url,
         "background_launch_blocked": bal_blocked,
     }
+    if not ok:
+        out["error"] = res.get("stderr") or res.get("error") or f"Could not launch {app_name} ({pkg})."
+    return out
 
 
 def _parse_timer_duration(duration_text: str, seconds: int = 0) -> int:
@@ -580,12 +699,13 @@ def set_device_timer(duration_text: str = "", seconds: int = 0, label: str = "")
     )
     return {
         **res,
-        "ok": bool(res.get("ok")) or bool(launch_intent_url),
+        "ok": bool(res.get("ok")),
         "seconds": sec,
         "duration_text": str(duration_text or "").strip(),
         "label": lab,
         "action": "android.intent.action.SET_TIMER",
         "launch_intent_url": launch_intent_url,
+        **({"error": res.get("stderr") or res.get("error") or "Could not set timer."} if not res.get("ok") else {}),
     }
 
 
@@ -621,28 +741,76 @@ def run_antigem_command(command: str) -> Dict[str, Any]:
 
 @needle_tool(triggers=[r"\b(tap|click|swipe|scroll|press|subscribe)\b.*\b(screen|button|on-screen|ui|channel)?\b", r"\baccessibility\b", r"\b(go home|go back|recent apps|take screenshot|read screen)\b"])
 def forward_to_accessibility_service(instruction: str) -> Dict[str, Any]:
-    """Forward on-screen UI taps, swipes, or navigation actions to the Kyros Android APK AccessibilityService."""
+    """Forward on-screen UI taps, swipes, typing, scrolling, or navigation actions to the Kyros Android APK AccessibilityService and wait briefly for the real result."""
     clean = str(instruction or "").strip()
     if not clean:
         return {"ok": False, "error": "instruction is required"}
     import urllib.request
+    payload = {"instruction": clean, "wait": True, "timeout": 6.0}
     try:
         req = urllib.request.Request(
             "http://127.0.0.1:8765/api/accessibility/queue",
-            data=json.dumps({"instruction": clean}).encode("utf-8"),
+            data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json", "Origin": "http://127.0.0.1:8765"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=3.0) as resp:
-            return json.loads(resp.read().decode("utf-8", "replace"))
+        with urllib.request.urlopen(req, timeout=8.5) as resp:
+            queued = json.loads(resp.read().decode("utf-8", "replace"))
     except Exception as exc:  # noqa: BLE001
         return {
             "ok": False,
             "bridge": "kyros_apk_accessibility_service",
             "queued": False,
+            "executed": False,
             "instruction": clean,
-            "error": str(exc),
+            "error": f"Kyros backend accessibility bridge unreachable: {exc}",
         }
+    if not isinstance(queued, dict):
+        return {"ok": False, "instruction": clean, "error": "Accessibility bridge returned no response."}
+    action_id = str(queued.get("action_id") or "")
+    connected = bool(queued.get("connected"))
+    executed = bool(queued.get("executed"))
+    result = queued.get("result") if isinstance(queued.get("result"), dict) else {}
+    if executed and result:
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        ok = bool(result.get("ok"))
+        out = {
+            "ok": ok,
+            "bridge": "kyros_apk_accessibility_service",
+            "queued": False,
+            "executed": True,
+            "connected": True,
+            "instruction": clean,
+            "action_id": action_id,
+            "action": (queued.get("item") or {}).get("action") if isinstance(queued.get("item"), dict) else "",
+            "result": result,
+            "data": data,
+            "stdout": f"Accessibility completed '{clean}'." if ok else "",
+            "error": "" if ok else str(result.get("error") or f"Accessibility action '{clean}' failed."),
+        }
+        if "text" in data:
+            out["text"] = data.get("text")
+        if "package" in data:
+            out["package"] = data.get("package")
+        return out
+    timeout_hit = bool(queued.get("timeout"))
+    return {
+        "ok": True,
+        "bridge": "kyros_apk_accessibility_service",
+        "queued": True,
+        "executed": False,
+        "connected": connected,
+        "timeout": timeout_hit,
+        "timeout_seconds": queued.get("timeout_seconds"),
+        "instruction": clean,
+        "action_id": action_id,
+        "item": queued.get("item") if isinstance(queued.get("item"), dict) else {},
+        "note": (
+            "Sent to AccessibilityService, but no confirmation arrived in time."
+            if timeout_hit
+            else "Queued; enable Kyros Accessibility Service in Android Settings to execute UI actions."
+        ),
+    }
 
 
 ALL_DEVICE_TOOLS = [
@@ -655,6 +823,7 @@ ALL_DEVICE_TOOLS = [
     take_photo,
     get_recent_sms,
     send_sms,
+    send_whatsapp_message,
     make_phone_call,
     save_contact,
     search_contacts,

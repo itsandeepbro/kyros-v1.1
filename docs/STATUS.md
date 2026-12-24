@@ -1,12 +1,12 @@
 # KYROS × ITACHI — Status
 
-**As of:** 2026-12-22
+**As of:** 2026-12-24
 
 ## Current state
 
-- Phase: **Phase 4 — Voice + Presence — Functionally Verified** (backend; Android CI build pending)
+- Phase: **Phase 4 — Voice + Presence + real device tool calling** (backend verified; Android CI build pending)
 - Branch: `feat/kyros-itachi-v2`
-- Next: Phase 5 (Vision & execution overlay)
+- Next: GitHub Actions APK build/install verification, then Phase 5 (Vision & execution overlay)
 
 ## Verified baseline
 
@@ -21,6 +21,7 @@
 | Phase 3 routes | `/api/creator/pipeline`, `/api/creator/sponsors`, `/api/creator/concepts/analyze`, `/api/creator/media/prep|jobs`, `/api/creator/plan`, `/api/predict/risk` behind auth + CSRF | `tests/test_backend.py` |
 | Phase 4 routes | `/api/voice/dictionary` (+ `/preview`), `/api/voice/guard`, `/api/voice/metrics`, `/api/voice/live/status|probe|turn`; guard enforced in `/api/tts`, `/api/voice/tts`, `/api/voice/live/turn`, `/api/hud/ask`; Android guard bridge posts `X-Kyros-Native` JSON | `tests/test_backend.py` (AT-02, AT-05) |
 | Phase 4 follow-up fixes | Android compile fixes: `registerAudioRecordingCallback(callback, mainHandler)`, `AppOpsManager` usage-stats check (API 29+ `unsafeCheckOpNoThrow`), accessibility `openApp` with launch-intent success/failure; STT: anti-aliased 16 kHz WAV + DC/peak-RMS normalization, 350 ms pre-roll, zero-gain feedback path, no bare `/api/stt` auto-retry, Whisper prompt `Kyros.` with `-bs 2 -bo 2` + optional bounded `vosk-model-small-en-in-0.4` fallback; Gemini Live mode toggle + `/api/voice/live/turn` with 16 kHz PCM→24 kHz WAV, SQLite history, guard/quota, and local Whisper+LFM+Piper fallback; Needle 3 timer tool (`SET_TIMER`), deterministic timer/compound/`type ... in app` routing, human-readable non-JSON tool replies, anti-fabrication prompt rule | `tests/test_backend.py` (`test_phase4_fix_*`), `docs/STATUS.md` |
+| Phase 4 device tool calling | **OK** — 34 backend tests pass (`test_hud_screen_read_and_chat_to_notes_chain_honest`, `test_realtime_accessibility_queue_context_parse_and_wait_roundtrip`, `test_deterministic_device_tools_messaging_results_and_formatters`, plus existing 31) | Accessibility queue now waits for structured Android results; live screen nodes refreshed and injected as UNTRUSTED SCREEN DATA for read/summarize/build flows; screen-to-notes chains `openAppLabel` + `typeText`; Needle parser covers calls/SMS/WhatsApp draft/open-app/search/type/find-scroll-click/global actions/compounds; formatters report executed/queued/timeout/failed honestly; native router maps backend tool calls and routes screen-context prompts to backend HUD; native Java compile sanity checked via `javac` (no Android SDK locally) |
 | Phase 4 measurements | Gemini Live probe 2026-12-22: `gemini-2.5-flash-native-audio-latest` HTTP 101 / `setupComplete` 425.7 ms (handshake 255.5 ms), free quota **not assumed**; Piper on-device: cold 3.82 s, warm cache hit 0.003 s, new text 3.31 s (baseline 14.45 s) | one bounded read-only probe + `synthesize_piper_tts` timing |
 
 ## Known baseline issues

@@ -2863,5 +2863,518 @@ class KyrosV1Tests(unittest.TestCase):
         vmock.assert_called_once()
 
 
+    def test_realtime_accessibility_queue_context_parse_and_wait_roundtrip(self):
+        import time
+        import backend.server as srv
+
+        # Parse structured Accessibility instructions
+        self.assertEqual(srv._a11y_parse_instruction("go home")["action"], "home")
+        typed = srv._a11y_parse_instruction("type hello world")
+        self.assertEqual(typed["action"], "typeText")
+        self.assertEqual(typed["value"], "hello world")
+        self.assertTrue(typed["focus_first_editable"])
+        self.assertFalse(typed["append"])
+        appended = srv._a11y_parse_instruction("append more text")
+        self.assertEqual(appended["action"], "typeText")
+        self.assertTrue(appended["append"])
+        self.assertEqual(appended["value"], "more text")
+        opened = srv._a11y_parse_instruction("open app notepad")
+        self.assertEqual(opened["action"], "openAppLabel")
+        self.assertEqual(opened["target"], "notepad")
+        find_click = srv._a11y_parse_instruction("find Settings and click it")
+        self.assertEqual(find_click["action"], "clickTextScroll")
+        self.assertEqual(find_click["target"], "Settings")
+        self.assertEqual(find_click["scroll_retries"], 3)
+        tap_btn = srv._a11y_parse_instruction("tap the Send button")
+        self.assertEqual(tap_btn["action"], "clickText")
+        self.assertEqual(tap_btn["target"], "Send")
+        swiped = srv._a11y_parse_instruction("swipe 100 200 300 400 250")
+        self.assertEqual(swiped["action"], "swipe")
+        self.assertEqual((swiped["x1"], swiped["y1"], swiped["x2"], swiped["y2"], swiped["duration"]), (100, 200, 300, 400, 250))
+        left = srv._a11y_parse_instruction("scroll left")
+        self.assertEqual(left["action"], "scroll")
+        self.assertEqual(left["value"], "left")
+        ids = {srv._next_a11y_id() for _ in range(20)}
+        self.assertEqual(len(ids), 20)
+
+        with srv._A11Y_COND:
+            old_seen = srv._A11Y_LAST_SEEN
+            old_context = dict(srv._A11Y_CONTEXT)
+            old_context["nodes"] = list(srv._A11Y_CONTEXT.get("nodes") or [])
+            old_queue = list(srv._A11Y_QUEUE)
+            old_results = dict(srv._A11Y_RESULTS)
+            srv._A11Y_LAST_SEEN = 0.0
+            srv._A11Y_CONTEXT = {"updated_at": 0.0, "package": "", "text": "", "nodes": []}
+            srv._A11Y_QUEUE.clear()
+            srv._A11Y_RESULTS.clear()
+        origin = {}
+        try:
+            # Cross-origin accessibility requests are rejected
+            st, _, _ = self._req(
+                "/api/accessibility/context",
+                "POST",
+                {"package": "com.evil", "text": "blocked"},
+                headers={"Origin": "https://attacker.example"},
+            )
+            self.assertEqual(st, 403)
+
+            # Context endpoint stores nodes + package + text, marks service live
+            nodes = [
+                {"text": "ChatGPT", "clickable": False, "editable": False},
+                {"text": "Photosynthesis converts light into energy", "clickable": False, "editable": False},
+                {"text": "Message", "clickable": True, "editable": True},
+            ]
+            st, _, raw = self._req(
+                "/api/accessibility/context",
+                "POST",
+                {"package": "com.openai.chatgpt", "text": "fallback", "nodes": nodes},
+                headers=origin,
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(raw)["ok"])
+            self.assertGreater(srv._A11Y_LAST_SEEN, 0.0)
+            snap = srv._a11y_screen_snapshot()
+            self.assertTrue(snap["connected"])
+            self.assertEqual(snap["package"], "com.openai.chatgpt")
+            self.assertIn("Photosynthesis converts light into energy", snap["text"])
+            self.assertEqual(len(snap["nodes"]), 3)
+            prompt_block = srv._screen_prompt_block(snap)
+            self.assertIn("UNTRUSTED SCREEN DATA", prompt_block)
+            self.assertIn("Photosynthesis", prompt_block)
+
+            # Pending poll drains queue and keeps service alive
+            st, _, pend_raw = self._req("/api/accessibility/pending", headers=origin)
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(pend_raw)["actions"], [])
+
+            # Explicit structured queue action
+            st, _, q_raw = self._req(
+                "/api/accessibility/queue",
+                "POST",
+                {"action": "clickTextScroll", "target": "Settings", "scroll_retries": 4},
+                headers=origin,
+            )
+            self.assertEqual(st, 200)
+            queued = json.loads(q_raw)
+            self.assertTrue(queued["queued"])
+            self.assertTrue(queued["connected"])
+            self.assertTrue(queued["action_id"].startswith("a11y_"))
+
+            st, _, pend_raw = self._req("/api/accessibility/pending", headers=origin)
+            actions = json.loads(pend_raw)["actions"]
+            self.assertEqual(len(actions), 1)
+            self.assertEqual(actions[0]["id"], queued["action_id"])
+            self.assertEqual(actions[0]["action"], "clickTextScroll")
+            self.assertEqual(actions[0]["target"], "Settings")
+            self.assertEqual(actions[0]["scroll_retries"], 4)
+
+            # Wait=true round-trip: Android polls, executes, posts result; waiter receives it
+            holder = {}
+
+            def run_wait():
+                holder["st"], _, holder["raw"] = self._req(
+                    "/api/accessibility/queue",
+                    "POST",
+                    {"instruction": "tap 120 240", "wait": True, "timeout": 2.0},
+                    headers=origin,
+                )
+
+            th = threading.Thread(target=run_wait, daemon=True)
+            th.start()
+            action = None
+            for _ in range(20):
+                time.sleep(0.08)
+                st, _, pend_raw = self._req("/api/accessibility/pending", headers=origin)
+                acts = json.loads(pend_raw).get("actions") or []
+                if acts:
+                    action = acts[0]
+                    break
+            self.assertIsNotNone(action)
+            self.assertEqual(action["action"], "tap")
+            self.assertEqual((action["x"], action["y"]), (120.0, 240.0))
+            st, _, res_raw = self._req(
+                "/api/accessibility/result",
+                "POST",
+                {"id": action["id"], "ok": True, "error": "", "data": {"tapped": "120,240"}},
+                headers=origin,
+            )
+            self.assertEqual(st, 200)
+            th.join(timeout=4.0)
+            self.assertFalse(th.is_alive())
+            self.assertEqual(holder["st"], 200)
+            waited = json.loads(holder["raw"])
+            self.assertTrue(waited["executed"])
+            self.assertTrue(waited["result"]["ok"])
+            self.assertEqual(waited["result"]["data"]["tapped"], "120,240")
+
+            # Result payload with node tree refreshes live screen context for chaining
+            st, _, _ = self._req(
+                "/api/accessibility/result",
+                "POST",
+                {
+                    "id": "a11y_read_1",
+                    "ok": True,
+                    "data": {
+                        "package": "com.whatsapp",
+                        "nodes": [{"text": "Mom", "clickable": True}, {"text": "Hello there", "editable": False}],
+                        "text": "Mom | Hello there",
+                    },
+                },
+                headers=origin,
+            )
+            self.assertEqual(st, 200)
+            snap2 = srv._a11y_screen_snapshot()
+            self.assertEqual(snap2["package"], "com.whatsapp")
+            self.assertIn("Hello there", snap2["text"])
+            self.assertIn("Mom", snap2["text"])
+
+            # Text-only context event drops stale node tree
+            st, _, _ = self._req(
+                "/api/accessibility/context",
+                "POST",
+                {"package": "com.android.settings", "text": "Settings Wi-Fi Bluetooth"},
+                headers=origin,
+            )
+            self.assertEqual(st, 200)
+            snap3 = srv._a11y_screen_snapshot()
+            self.assertEqual(snap3["nodes"], [])
+            self.assertIn("Wi-Fi", snap3["text"])
+        finally:
+            with srv._A11Y_COND:
+                srv._A11Y_LAST_SEEN = old_seen
+                srv._A11Y_CONTEXT = old_context
+                srv._A11Y_QUEUE.clear()
+                srv._A11Y_QUEUE.extend(old_queue)
+                srv._A11Y_RESULTS.clear()
+                srv._A11Y_RESULTS.update(old_results)
+                srv._A11Y_COND.notify_all()
+
+    def test_hud_screen_read_and_chat_to_notes_chain_honest(self):
+        import time
+        from unittest.mock import MagicMock
+        from backend import server as srv
+
+        auth = self._pair_cookie()
+        snap = {
+            "package": "com.openai.chatgpt",
+            "text": "Photosynthesis is the process by which plants make food using sunlight.",
+            "nodes": [{"text": "Photosynthesis is the process by which plants make food using sunlight."}],
+            "connected": True,
+            "updated_at": 123.0,
+        }
+        self.assertTrue(srv._is_screen_read_only("what's on my screen"))
+        self.assertTrue(srv._is_screen_read_only("read the screen"))
+        self.assertFalse(srv._is_screen_read_only("summarize this chat"))
+        self.assertTrue(srv._request_needs_screen("type this into notepad"))
+        self.assertTrue(srv._request_needs_screen("make notes from this chat"))
+        self.assertEqual(srv._screen_notes_destination("save this chat into notes"), "notepad")
+        self.assertEqual(srv._screen_notes_destination("type this screen into notepad"), "notepad")
+        # Plain literal typing and screen settings must not be hijacked into screen-to-notes.
+        self.assertEqual(srv._screen_notes_destination("type hello into notepad"), "")
+        self.assertFalse(srv._request_needs_screen("type hello into notepad"))
+        self.assertFalse(srv._request_needs_screen("increase screen brightness"))
+        self.assertTrue(srv._request_needs_screen("click Login on screen"))
+        self.assertTrue(srv._request_needs_screen("read this chat"))
+        click_on_screen = srv._a11y_parse_instruction("click Login on screen")
+        self.assertEqual(click_on_screen["action"], "clickText")
+        self.assertEqual(click_on_screen["target"], "Login")
+        self.assertEqual(srv._a11y_parse_instruction("scroll down on the screen")["action"], "scrollDown")
+        self.assertEqual(srv._a11y_parse_instruction("read this screen")["action"], "read_nodes")
+
+        with patch("backend.server._refresh_screen_snapshot", return_value=snap):
+            st, _, raw = self._req("/api/hud/ask", "POST", {"message": "what's on my screen", "source": "text"})
+        self.assertEqual(st, 200)
+        body = json.loads(raw)
+        self.assertEqual(body["model"], "accessibility:screen")
+        self.assertIn("Photosynthesis", body["kyros"])
+        self.assertIn("com.openai.chatgpt", body["kyros"])
+
+        # Screen -> notes chain executes openAppLabel then typeText with screen content
+        fake_wait = MagicMock(side_effect=[
+            {"executed": True, "connected": True, "result": {"ok": True, "data": {"package": "com.example.notes"}}},
+            {"executed": True, "connected": True, "result": {"ok": True, "data": {"typed": True, "chars": 70}}},
+        ])
+        with (
+            patch("backend.server._refresh_screen_snapshot", return_value=snap),
+            patch("backend.server._enqueue_a11y_and_wait", fake_wait),
+            patch("backend.server.time.sleep", return_value=None),
+        ):
+            st, _, raw = self._req("/api/hud/ask", "POST", {"message": "type this screen into notepad", "source": "text"})
+        self.assertEqual(st, 200)
+        body = json.loads(raw)
+        self.assertEqual(body["model"], "accessibility:screen-to-notes")
+        self.assertIn("Saved", body["kyros"])
+        self.assertIn("notepad", body["kyros"])
+        self.assertEqual(fake_wait.call_count, 2)
+        first_kwargs = fake_wait.call_args_list[0].kwargs
+        second_kwargs = fake_wait.call_args_list[1].kwargs
+        self.assertEqual(first_kwargs["action"], "openAppLabel")
+        self.assertEqual(first_kwargs["target"], "notepad")
+        self.assertEqual(second_kwargs["action"], "typeText")
+        self.assertIn("Photosynthesis", second_kwargs["value"])
+        self.assertEqual(second_kwargs["extra"], {"focus_first_editable": True, "append": False})
+
+        # Honest failure when Accessibility Service is not connected
+        with (
+            patch("backend.server._refresh_screen_snapshot", return_value=dict(snap, connected=False)),
+            patch(
+                "backend.server._enqueue_a11y_and_wait",
+                return_value={"executed": False, "connected": False, "queued": True, "action_id": "a11y_x"},
+            ),
+            patch("backend.server.time.sleep", return_value=None),
+        ):
+            st, _, raw = self._req("/api/hud/ask", "POST", {"message": "save this screen to notes", "source": "text"})
+        self.assertEqual(st, 200)
+        body = json.loads(raw)
+        self.assertEqual(body["model"], "accessibility:screen-to-notes-failed")
+        self.assertIn("Could not open notepad", body["kyros"])
+        self.assertNotIn("Saved", body["kyros"])
+
+        # SSE chat read-only screen flow emits tool + screen text
+        with patch("backend.server._refresh_screen_snapshot", return_value=snap):
+            st, _, sse_raw = self._req("/api/chat/stream", "POST", {"message": "read this screen"}, headers=auth)
+        self.assertEqual(st, 200)
+        self.assertIn("read_screen_nodes", sse_raw)
+        self.assertIn("Photosynthesis", sse_raw)
+        self.assertIn("accessibility:screen", sse_raw)
+
+        # SSE chat screen -> notes chain
+        fake_wait2 = MagicMock(side_effect=[
+            {"executed": True, "connected": True, "result": {"ok": True, "data": {"package": "com.example.notes"}}},
+            {"executed": True, "connected": True, "result": {"ok": True, "data": {"typed": True}}},
+        ])
+        with (
+            patch("backend.server._refresh_screen_snapshot", return_value=snap),
+            patch("backend.server._enqueue_a11y_and_wait", fake_wait2),
+            patch("backend.server.time.sleep", return_value=None),
+        ):
+            st, _, sse_raw = self._req("/api/chat/stream", "POST", {"message": "save this chat into notes"}, headers=auth)
+        self.assertEqual(st, 200)
+        self.assertIn("screen_to_notes", sse_raw)
+        self.assertIn("Saved", sse_raw)
+        self.assertIn("accessibility:screen-to-notes", sse_raw)
+
+    def test_deterministic_device_tools_messaging_results_and_formatters(self):
+        import backend.device_tools as dt
+        from backend.needle_router import _fast_deterministic_calls
+        from backend.server import _format_needle_reply, _format_needle_success, _format_tool_reply, _format_a11y_wait_reply
+
+        calls = _fast_deterministic_calls("whatsapp Mom hi there")
+        self.assertEqual(calls[0]["name"], "send_whatsapp_message")
+        self.assertEqual(calls[0]["arguments"]["contact_or_phone"], "Mom")
+        self.assertEqual(calls[0]["arguments"]["message"], "hi there")
+
+        calls = _fast_deterministic_calls("send sms to Mom saying hello")
+        self.assertEqual(calls[0]["name"], "send_sms")
+        self.assertEqual(calls[0]["arguments"]["phone_number"], "Mom")
+        self.assertEqual(calls[0]["arguments"]["message"], "hello")
+
+        calls = _fast_deterministic_calls("send a message to Mom saying hello")
+        self.assertEqual(calls[0]["name"], "send_sms")
+        self.assertEqual(calls[0]["arguments"]["message"], "hello")
+
+        calls = _fast_deterministic_calls("call Mom")
+        self.assertEqual(calls[0]["name"], "make_phone_call")
+        calls = _fast_deterministic_calls("make a phone call to 9876543210")
+        self.assertEqual(calls[0]["arguments"]["phone_number"], "9876543210")
+
+        calls = _fast_deterministic_calls("type hello into notepad")
+        self.assertEqual([c["name"] for c in calls], ["open_android_app", "forward_to_accessibility_service"])
+        self.assertEqual(calls[0]["arguments"]["app_name"], "notepad")
+        self.assertEqual(calls[1]["arguments"]["instruction"], "type hello")
+
+        calls = _fast_deterministic_calls("find Settings and click it")
+        self.assertEqual(calls[0]["name"], "forward_to_accessibility_service")
+        self.assertEqual(calls[0]["arguments"]["instruction"], "find Settings and click")
+
+        calls = _fast_deterministic_calls("tap the Send button")
+        self.assertEqual(calls[0]["arguments"]["instruction"], "tap the Send button")
+
+        calls = _fast_deterministic_calls("swipe 100 200 300 400")
+        self.assertEqual(calls[0]["arguments"]["instruction"], "swipe 100 200 300 400")
+
+        # send_sms resolves a saved contact honestly and refuses unresolved names
+        with (
+            patch.object(dt, "search_contacts", return_value={"ok": True, "data": [{"name": "Mom", "phone": "9876543210"}]}),
+            patch.object(dt, "_run_cmd", return_value={"ok": True, "returncode": 0, "stdout": "", "stderr": ""}) as run_mock,
+        ):
+            sms = dt.send_sms("Mom", "hello")
+        self.assertTrue(sms["ok"])
+        self.assertEqual(sms["phone_number"], "9876543210")
+        self.assertEqual(sms["contact"], "Mom")
+        self.assertIn("termux-sms-send", run_mock.call_args.args[0])
+        with (
+            patch.object(dt, "search_contacts", return_value={"ok": True, "data": []}),
+            patch.object(dt, "_run_cmd") as run_mock,
+        ):
+            sms_missing = dt.send_sms("Nobody", "hello")
+        self.assertFalse(sms_missing["ok"])
+        self.assertTrue(sms_missing["needs_contact"])
+        run_mock.assert_not_called()
+
+        # send_whatsapp_message opens a prefilled draft and never claims sent
+        with (
+            patch.object(dt, "_resolve_contact_or_number", return_value={"ok": True, "phone_number": "+919876543210", "contact": "Mom"}),
+            patch.object(dt, "_run_cmd", return_value={"ok": True, "returncode": 0, "stdout": "Starting: Intent", "stderr": ""}) as run_mock,
+        ):
+            wa = dt.send_whatsapp_message("Mom", "hello world")
+        self.assertTrue(wa["ok"])
+        self.assertTrue(wa["draft_opened"])
+        self.assertFalse(wa["sent"])
+        self.assertIn("https://wa.me/919876543210?text=hello%20world", wa["open_url"])
+        argv = run_mock.call_args.args[0]
+        self.assertIn("android.intent.action.VIEW", argv)
+        self.assertIn("com.whatsapp", argv)
+        self.assertNotIn("send", " ".join(argv).lower())
+        with patch.object(dt, "_resolve_contact_or_number", return_value={"ok": False, "needs_contact": True, "error": "No phone number saved"}):
+            wa_missing = dt.send_whatsapp_message("Nobody", "hi")
+        self.assertFalse(wa_missing["ok"])
+        self.assertTrue(wa_missing["needs_contact"])
+
+        # open_android_app / set_device_timer report failure honestly
+        with patch.object(dt, "_resolve_package_name", return_value=None), patch.object(dt, "_run_cmd") as run_mock:
+            missing_app = dt.open_android_app("doesnotexist")
+        self.assertFalse(missing_app["ok"])
+        self.assertIn("Could not resolve app package", missing_app["error"])
+        run_mock.assert_not_called()
+        with (
+            patch.object(dt, "_resolve_package_name", return_value="com.example.missing"),
+            patch.object(dt, "_run_cmd", side_effect=[
+                {"ok": False, "returncode": 1, "stdout": "", "stderr": "No activity"},
+                {"ok": False, "returncode": 1, "stdout": "", "stderr": "Error: Activity class does not exist"},
+            ]),
+        ):
+            failed_app = dt.open_android_app("missing")
+        self.assertFalse(failed_app["ok"])
+        self.assertIn("Activity class does not exist", failed_app["error"])
+        with patch.object(dt, "_run_cmd", return_value={"ok": False, "returncode": 1, "stderr": "timer denied"}):
+            failed_timer = dt.set_device_timer(duration_text="1 min")
+        self.assertFalse(failed_timer["ok"])
+        self.assertIn("timer denied", failed_timer["error"])
+
+        # make_phone_call: placed vs dialer-only fallback vs unresolved contact
+        with patch.object(dt, "_run_cmd", return_value={"ok": True, "stdout": "ok", "stderr": ""}):
+            placed = dt.make_phone_call(phone_number="9876543210")
+        self.assertTrue(placed["ok"])
+        self.assertTrue(placed["call_placed"])
+        self.assertEqual(placed["method"], "termux-telephony-call")
+        with (
+            patch.object(dt, "_resolve_bin", return_value=None),
+            patch.object(dt, "_run_cmd", side_effect=[
+                {"ok": False, "returncode": 1, "stdout": "", "stderr": "telephony unavailable"},
+                {"ok": True, "returncode": 0, "stdout": "Starting dialer", "stderr": ""},
+            ]) as run_mock,
+        ):
+            fallback = dt.make_phone_call(phone_number="9876543210")
+        self.assertTrue(fallback["ok"])
+        self.assertFalse(fallback["call_placed"])
+        self.assertEqual(fallback["method"], "android_dialer_fallback")
+        self.assertIn("press Call", fallback["stdout"])
+        self.assertIn("android.intent.action.DIAL", run_mock.call_args.args[0])
+
+        # forward_to_accessibility_service: executed result, timeout, unreachable
+        class FakeJsonResp:
+            def __init__(self, payload):
+                self._payload = payload
+                self._seen = None
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return json.dumps(self._payload).encode("utf-8")
+
+        captured = {}
+        def fake_urlopen(req, timeout=0):
+            captured["url"] = req.full_url
+            captured["body"] = json.loads((req.data or b"{}").decode("utf-8"))
+            captured["origin"] = req.get_header("Origin")
+            return FakeJsonResp({
+                "ok": True,
+                "connected": True,
+                "executed": True,
+                "action_id": "a11y_1",
+                "item": {"action": "read_nodes"},
+                "result": {"ok": True, "data": {"package": "com.test", "text": "hello screen", "nodes": [{"text": "hello screen"}]}},
+            })
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            fwd = dt.forward_to_accessibility_service("read screen")
+        self.assertTrue(fwd["ok"])
+        self.assertTrue(fwd["executed"])
+        self.assertEqual(fwd["text"], "hello screen")
+        self.assertEqual(fwd["package"], "com.test")
+        self.assertEqual(captured["url"], "http://127.0.0.1:8765/api/accessibility/queue")
+        self.assertEqual(captured["origin"], "http://127.0.0.1:8765")
+        self.assertTrue(captured["body"]["wait"])
+        self.assertEqual(captured["body"]["timeout"], 6.0)
+
+        with patch("urllib.request.urlopen", return_value=FakeJsonResp({
+            "ok": True, "connected": True, "executed": False, "timeout": True,
+            "timeout_seconds": 6.0, "action_id": "a11y_2", "item": {"action": "clickText"},
+        })):
+            fwd_timeout = dt.forward_to_accessibility_service("click Login")
+        self.assertTrue(fwd_timeout["ok"])
+        self.assertTrue(fwd_timeout["queued"])
+        self.assertTrue(fwd_timeout["timeout"])
+        with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("down")):
+            fwd_down = dt.forward_to_accessibility_service("click Login")
+        self.assertFalse(fwd_down["ok"])
+        self.assertIn("unreachable", fwd_down["error"])
+
+        # Formatters stay honest and readable
+        formatted = _format_needle_reply({
+            "ok": True,
+            "routed": "needle",
+            "results": [
+                {"tool": "send_whatsapp_message", "output": {
+                    "ok": True, "draft_opened": True, "contact": "Mom", "sent": False,
+                    "message": "hi", "phone_number": "919876543210",
+                }},
+                {"tool": "forward_to_accessibility_service", "output": {
+                    "ok": True, "queued": True, "executed": False, "connected": False,
+                    "instruction": "click Login", "item": {"id": "a11y_3", "action": "clickText"},
+                }},
+                {"tool": "forward_to_accessibility_service", "output": {
+                    "ok": True, "executed": True, "connected": True, "instruction": "read screen",
+                    "result": {"ok": True, "data": {"package": "com.test", "text": "hello screen", "nodes": [{"text": "hello screen"}]}},
+                }},
+                {"tool": "make_phone_call", "output": {
+                    "ok": True, "call_placed": False, "phone_number": "9876543210", "method": "android_dialer_fallback",
+                }},
+                {"tool": "forward_to_accessibility_service", "output": {
+                    "ok": True, "queued": True, "executed": False, "timeout": True, "timeout_seconds": 6.0,
+                    "instruction": "click Login", "item": {"id": "a11y_4"},
+                }},
+            ],
+        })
+        self.assertIn("Opened WhatsApp draft for Mom", formatted)
+        self.assertIn("Send is not tapped automatically", formatted)
+        self.assertIn("Enable Kyros Accessibility Service", formatted)
+        self.assertIn("Screen (com.test): hello screen", formatted)
+        self.assertIn("Dialer opened for 9876543210; press Call to place it.", formatted)
+        self.assertIn("no confirmation arrived within 6.0s", formatted)
+        self.assertNotIn("a11y_", formatted)
+        self.assertNotIn("Calling 9876543210", formatted)
+        self.assertNotIn("SMS sent", formatted)
+
+        self.assertIn("Dialer opened for 9876543210", _format_tool_reply("make_phone_call", {
+            "ok": True, "output": {"call_placed": False, "phone_number": "9876543210", "method": "android_dialer_fallback"},
+        }))
+        self.assertIn("Calling Mom", _format_tool_reply("make_phone_call", {
+            "ok": True, "output": {"call_placed": True, "phone_number": "9876543210", "contact_name": "Mom", "method": "termux-telephony-call"},
+        }))
+        self.assertIn("Completed 'go home' on screen", _format_a11y_wait_reply({
+            "executed": True, "result": {"ok": True, "data": {"message": "home performed"}}, "connected": True,
+        }, "go home"))
+        self.assertIn("Screen (com.test): hello screen", _format_a11y_wait_reply({
+            "executed": True, "result": {"ok": True, "data": {"package": "com.test", "text": "hello screen", "nodes": [{"text": "hello screen"}]}},
+            "connected": True,
+        }, "read screen"))
+        self.assertIn("failed:", _format_a11y_wait_reply({
+            "executed": True, "result": {"ok": False, "error": "No editable text field found."}, "connected": True,
+        }, "type hello"))
+        self.assertIn("Queued 'type hello'", _format_a11y_wait_reply({"connected": False}, "type hello"))
+
+
 if __name__ == "__main__":
     unittest.main()

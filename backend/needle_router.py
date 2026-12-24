@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import threading
+import time
 from typing import Any, Dict, List, Optional
 import urllib.error
 import urllib.request
@@ -51,6 +52,7 @@ _TOOL_DOMAIN_PATTERNS: Dict[str, re.Pattern[str]] = {
     "take_photo": re.compile(r"\b(take\s+(?:a\s+)?(?:photo|picture|pic|selfie)|snap\s+photo|capture\s+photo)\b", re.I),
     "get_recent_sms": re.compile(r"\b(sms|text\s*messages?|inbox|recent\s*messages?|unread\s*messages?)\b", re.I),
     "send_sms": re.compile(r"\b(send\s+(?:an?\s+)?sms|send\s+(?:a\s+)?text|message\s+to\s+\+?\d+)\b", re.I),
+    "send_whatsapp_message": re.compile(r"\bwhatsapp\b.*\b(?:message|send|text|draft)\b|\bsend\s+(?:a\s+)?whatsapp\b", re.I),
     "make_phone_call": re.compile(r"\b(call|dial|phone|ring)\b", re.I),
     "search_contacts": re.compile(r"\b(contact|contacts|phonebook|find\s+number|save\s+contact|add\s+contact)\b", re.I),
     "save_contact": re.compile(r"\b(?:save|add|store)\s+(?:new\s+)?(?:contact|number)\b", re.I),
@@ -178,15 +180,17 @@ def _fast_single_deterministic(cleaned: str) -> Optional[List[Dict[str, Any]]]:
                 "arguments": {"duration_text": duration_text, "seconds": secs, "label": label},
             }]
 
-    # "type <text> in <app>" -> open app + accessibility type
-    m_type_in = re.match(r"^(?:type|write)\s+(.+?)\s+in\s+([a-zA-Z0-9 ._:-]+)$", cleaned, re.I)
+    # "type/append <text> in <app>" -> open app + accessibility typing
+    m_type_in = re.match(r"^(type|write|append)\s+(.+?)\s+(?:in|into)\s+([a-zA-Z0-9 ._:-]+)$", cleaned, re.I)
     if m_type_in and "open_android_app" in TOOL_MAP and "forward_to_accessibility_service" in TOOL_MAP:
-        typed_text = m_type_in.group(1).strip().strip('"\'')
-        app_name = m_type_in.group(2).strip()
+        verb = m_type_in.group(1).lower()
+        typed_text = m_type_in.group(2).strip().strip('"\'')
+        app_name = m_type_in.group(3).strip()
         if typed_text and app_name:
+            prefix = "append " if verb == "append" else "type "
             return [
                 {"name": "open_android_app", "arguments": {"app_name": app_name, "query": ""}},
-                {"name": "forward_to_accessibility_service", "arguments": {"instruction": "type " + typed_text}},
+                {"name": "forward_to_accessibility_service", "arguments": {"instruction": prefix + typed_text}},
             ]
 
     # Save contact ("save contact Mom 9876543210")
@@ -198,18 +202,61 @@ def _fast_single_deterministic(cleaned: str) -> Optional[List[Dict[str, Any]]]:
     if m_save and "save_contact" in TOOL_MAP:
         return [{"name": "save_contact", "arguments": {"name": m_save.group(1).strip(), "phone_number": m_save.group(2).strip()}}]
 
-    # Send SMS / text
+    # WhatsApp draft message ("whatsapp Mom hi", "send whatsapp message to Mom saying hi", "message Mom on whatsapp saying hi")
+    if re.search(r"\b(?:whatsapp|wa)\b", cleaned, re.I) and "send_whatsapp_message" in TOOL_MAP:
+        m_wa = re.match(
+            r"^(?:send\s+)?whatsapp\s+(?:message\s+)?(?:to\s+)?(.+?)(?:\s+(?:saying|that|message)\s+|\s*:\s*)(.+)$",
+            cleaned,
+            re.I,
+        )
+        if not m_wa:
+            m_wa = re.match(
+                r"^(?:message|text)\s+(.+?)\s+on\s+whatsapp(?:\s+(?:saying|that)\s+|\s*:\s*)(.+)$",
+                cleaned,
+                re.I,
+            )
+        if not m_wa:
+            m_wa = re.match(
+                r"^(?:send\s+)?(?:a\s+)?(?:whatsapp\s+)?(?:message|text)\s+(?:to\s+)?(.+?)(?:\s*:\s*|\s+(?:saying|that)\s+)(.+)$",
+                cleaned,
+                re.I,
+            )
+        if not m_wa and re.match(r"^(?:send\s+)?whatsapp\s+(?!call\b)", cleaned, re.I):
+            m_wa = re.match(
+                r"^(?:send\s+)?whatsapp\s+(?:message\s+)?(?:to\s+)?"
+                r"(\+?[0-9][0-9\s-]{4,18}|[A-Za-z][A-Za-z0-9._'-]{0,30})\s+(.+)$",
+                cleaned,
+                re.I,
+            )
+        if m_wa:
+            who = re.sub(r"\s+(?:on|via)\s+(?:whatsapp|wa)$", "", m_wa.group(1).strip(), flags=re.I).strip()
+            return [{"name": "send_whatsapp_message", "arguments": {
+                "contact_or_phone": who,
+                "message": m_wa.group(2).strip(),
+            }}]
+
+    # Send SMS / text (number or saved contact name)
     m_sms = re.match(
-        r"^(?:send\s+)?(?:an?\s+)?(?:sms|text)\s+(?:message\s+)?(?:to\s+)?(\+?[0-9][0-9\s-]{4,18}?)\s+(?:saying|that|:|-)?\s*(.+)$",
+        r"^(?:send\s+)?(?:an?\s+)?(?:sms|text|message)\s+(?:message\s+)?(?:to\s+)?(.+?)\s+(?:saying|that|:|-)\s*(.+)$",
         cleaned,
         re.I,
     )
     if m_sms and "send_sms" in TOOL_MAP:
-        return [{"name": "send_sms", "arguments": {"phone_number": re.sub(r"[^0-9+]", "", m_sms.group(1)), "message": m_sms.group(2).strip()}}]
+        target = m_sms.group(1).strip()
+        if target.lower() not in ("me", "this", "it"):
+            return [{"name": "send_sms", "arguments": {"phone_number": target, "message": m_sms.group(2).strip()}}]
+    m_sms_num = re.match(
+        r"^(?:send\s+)?(?:an?\s+)?(?:sms|text)\s+(?:message\s+)?(?:to\s+)?(\+?[0-9][0-9\s-]{4,18}?)\s+(?:saying|that|:|-)?\s*(.+)$",
+        cleaned,
+        re.I,
+    )
+    if m_sms_num and "send_sms" in TOOL_MAP:
+        return [{"name": "send_sms", "arguments": {"phone_number": re.sub(r"[^0-9+]", "", m_sms_num.group(1)), "message": m_sms_num.group(2).strip()}}]
 
     # Call or dial contact / number
     m_call = re.match(
-        r"^(?:make\s+(?:a\s+)?(?:phone\s+)?call\s+(?:to\s+)?|call|dial|ring)\s+([+0-9A-Za-z][+0-9A-Za-z\s._'-]{1,40})$",
+        r"^(?:(?:make|place)\s+(?:a\s+)?(?:phone\s+)?call\s+(?:to\s+)?|(?:call|dial|ring)\s+)"
+        r"([+0-9A-Za-z][+0-9A-Za-z\s._'-]{1,40})$",
         cleaned,
         re.I,
     )
@@ -347,12 +394,35 @@ def _fast_single_deterministic(cleaned: str) -> Optional[List[Dict[str, Any]]]:
         return [{"name": "forward_to_accessibility_service", "arguments": {"instruction": "screenshot"}}]
     if re.match(r"^(?:lock\s+(?:the\s+)?screen|lock\s+phone)$", lower) and "forward_to_accessibility_service" in TOOL_MAP:
         return [{"name": "forward_to_accessibility_service", "arguments": {"instruction": "lock screen"}}]
-    if re.match(r"^(?:read|show|get)\s+(?:the\s+)?screen(?:\s+(?:text|content))?$", lower) and "forward_to_accessibility_service" in TOOL_MAP:
+    if re.match(
+        r"^(?:read|show|get|scan|dump|inspect)\s+(?:the\s+|my\s+|this\s+)?(?:screen(?:\s+(?:text|content|nodes))?|ui\s+hierarchy|"
+        r"chatgpt(?:\s+(?:chat|conversation|screen))?|(?:this|current)\s+(?:chat|conversation|screen|page))$",
+        lower,
+    ) and "forward_to_accessibility_service" in TOOL_MAP:
         return [{"name": "forward_to_accessibility_service", "arguments": {"instruction": "read screen"}}]
+    if re.match(r"^(?:what(?:'s|\s+is)\s+on\s+(?:my|the)\s+screen|read\s+(?:my|the)\s+chat)$", lower) and "forward_to_accessibility_service" in TOOL_MAP:
+        return [{"name": "forward_to_accessibility_service", "arguments": {"instruction": "read screen"}}]
+    m_find_click = re.match(r"^(?:find|locate|scroll\s+to)\s+(.+?)\s+and\s+(?:tap|click|press)(?:\s+(?:on\s+)?(.+))?$", cleaned, re.I)
+    if m_find_click and "forward_to_accessibility_service" in TOOL_MAP:
+        second = (m_find_click.group(2) or "").strip()
+        target = m_find_click.group(1).strip() if second.lower() in ("", "it", "that", "this", "the button") else second
+        return [{"name": "forward_to_accessibility_service", "arguments": {
+            "instruction": f"find {target} and click",
+        }}]
+    if re.match(r"^append\s+.+$", lower) and "forward_to_accessibility_service" in TOOL_MAP:
+        return [{"name": "forward_to_accessibility_service", "arguments": {"instruction": cleaned}}]
     if re.match(r"^scroll\s+(?:down|up)$", lower) and "forward_to_accessibility_service" in TOOL_MAP:
         return [{"name": "forward_to_accessibility_service", "arguments": {"instruction": cleaned}}]
     if re.match(r"^(?:tap|click|press|swipe|scroll|type|write)\s+.+$", lower) and "forward_to_accessibility_service" in TOOL_MAP:
         return [{"name": "forward_to_accessibility_service", "arguments": {"instruction": cleaned}}]
+
+    # Wi-Fi / Bluetooth toggle requests -> open matching Android Settings panel honestly
+    m_toggle = re.match(r"^(?:turn|switch)\s+(?:on|off)\s+(wi-?fi|wifi|bluetooth)$", lower)
+    if m_toggle and "open_android_app" in TOOL_MAP:
+        return [{"name": "open_android_app", "arguments": {
+            "app_name": "settings",
+            "query": "bluetooth" if "bluetooth" in m_toggle.group(1) else "wifi",
+        }}]
 
     # Open settings panel ("open settings wifi")
     m_set = re.match(r"^(?:open\s+)?(?:android\s+)?settings\s+([a-z-]+)$", lower)
@@ -522,9 +592,13 @@ def route_and_execute(
             }
         results: List[Dict[str, Any]] = []
         if execute:
+            prev_name = ""
             for call in calls:
                 name = str(call.get("name") or "")
                 args = call.get("arguments") or {}
+                if prev_name == "open_android_app" and name == "forward_to_accessibility_service":
+                    # Let the newly launched app surface its window before UI automation runs.
+                    time.sleep(0.9)
                 fn = TOOL_MAP.get(name)
                 if fn is None:
                     results.append({"tool": name, "ok": False, "error": f"Unknown tool: {name}"})
@@ -534,6 +608,7 @@ def route_and_execute(
                     results.append({"tool": name, "arguments": args, "output": out})
                 except Exception as exc:
                     results.append({"tool": name, "arguments": args, "ok": False, "error": str(exc)})
+                prev_name = name
         return {
             "ok": True,
             "routed": "needle",
